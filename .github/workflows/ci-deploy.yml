@@ -1,0 +1,112 @@
+name: CI / Deploy
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-plane-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npx wrangler deploy --dry-run --outdir dist
+
+  # Job conditions cannot reference secrets. Pass only booleans, on main only.
+  configured:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      database: ${{ steps.check.outputs.database }}
+      cloudflare: ${{ steps.check.outputs.cloudflare }}
+    steps:
+      - id: check
+        env:
+          DATABASE: ${{ secrets.DATABASE_MIGRATOR_URL != '' }}
+          CLOUDFLARE: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+        run: |
+          echo "database=$DATABASE" >> "$GITHUB_OUTPUT"
+          echo "cloudflare=$CLOUDFLARE" >> "$GITHUB_OUTPUT"
+
+  migrate:
+    needs: [verify, configured]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.configured.outputs.database == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Apply migrations and verify checksums
+        env:
+          DATABASE_MIGRATOR_URL: ${{ secrets.DATABASE_MIGRATOR_URL }}
+        run: |
+          npm run db:migrate
+          npm run db:status
+
+  deploy:
+    needs: [verify, configured, migrate]
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.configured.outputs.cloudflare == 'true' &&
+      vars.HYPERDRIVE_ID != '' && vars.TRACES_BUCKET_NAME != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Configure bindings in a temporary copy
+        env:
+          HYPERDRIVE_ID: ${{ vars.HYPERDRIVE_ID }}
+          TRACES_BUCKET_NAME: ${{ vars.TRACES_BUCKET_NAME }}
+        run: |
+          jq '.hyperdrive[0].id = env.HYPERDRIVE_ID | .r2_buckets[0].bucket_name = env.TRACES_BUCKET_NAME' \
+            wrangler.jsonc > .wrangler.deploy.json
+      # Wrangler builds both Dockerfiles from the containers array before publishing.
+      - name: Build studio-heavy and light-mcp with Docker and deploy Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy --config .wrangler.deploy.json
+      - name: Check public health
+        if: vars.AGENT_PLANE_PUBLIC_URL != ''
+        env:
+          PUBLIC_URL: ${{ vars.AGENT_PLANE_PUBLIC_URL }}
+        run: |
+          curl --proto '=https' --fail --silent --show-error --max-time 15 --retry 5 --retry-all-errors \
+            "${PUBLIC_URL%/}/healthz" | jq -e '.ok == true' >/dev/null

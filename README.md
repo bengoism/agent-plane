@@ -107,40 +107,16 @@ Worker → ControlCoordinator (one Durable Object, shared Fetch router)
                                       └─ loopback proxy → configured MCP
 ```
 
-1. Install with `npm ci`. Use a dedicated Supabase database. As its migration
-   owner, apply `migrations/0001_init.sql` then `0002_runtime.sql` once. The
-   first enables RLS, the second defines roles and policies. Create a separate
-   login and set its password securely (for example with psql's `\password`).
+Follow the [deploy checklist](docs/deploy.md) for Supabase bootstrap, Cloudflare
+bindings, GitHub Actions and Bengt. Keep the database private. Only the migration
+owner runs `npm run db:migrate` and `npm run db:status`. Hyperdrive uses a separate
+non-owner login with transaction-local role selection and a bound `app.project_id`.
+Admin scope handles project lookup, cross-project inspection and recovery.
 
-   ```sql
-   CREATE ROLE plane_backend LOGIN NOINHERIT NOBYPASSRLS;
-   GRANT agent_plane_admin, agent_plane_tenant TO plane_backend;
-   ```
-
-   Use only this login for Hyperdrive. Keep the tables private to this service.
-   Never give the login ownership or direct table grants. The service uses
-   transaction-local role selection and a bound `app.project_id`. Admin scope
-   handles project lookup, cross-project inspection and recovery.
-2. Insert each project as the owner. Set immutable `id` and `slug`, `name`,
-   `default_profile`, optional trusted HTTPS `webhook_url` and `api_key_hash`
-   (32 raw SHA-256 bytes of a distinct random project key, hashed offline).
-   The Worker refreshes the directory for authentication. Use an uncached
-   [Hyperdrive Postgres connection](https://developers.cloudflare.com/hyperdrive/examples/connect-to-postgres/postgres-drivers-and-libraries/postgres-js/)
-   and a private R2 bucket with an appropriate retention policy. Replace the
-   Hyperdrive ID and bucket name in your deployment copy of `wrangler.jsonc`.
-3. Configure Worker secrets through the dashboard or `npx wrangler secret put`.
-   Use independent random `ADMIN_TOKEN` and `RUNNER_SECRET` values. Set
-   `CODEX_API_KEY` and/or `ANTHROPIC_API_KEY` for the providers in use.
-   Set `PROJECT_SETTINGS` to a JSON object keyed by project slug. Each entry
-   needs `mcpUrls` (array of exact trusted HTTPS URLs). Include `webhookSecret`
-   for signed delivery, and `agentId` and `environmentId` for Managed Agents.
-   Keep the JSON in secret storage. Worker requests cannot override the project
-   profile or webhook destination.
-4. With Docker running, check `npm run typecheck`, `npm test` and
-   `npx wrangler deploy --dry-run --outdir dist`. Review the bindings and
-   container builds. For an authorized release to a Containers-enabled account,
-   run `npx wrangler deploy` from the deployment copy. Check `/healthz`,
-   authenticated `/ui`, and project-scoped `GET /v1/runs` before sending work.
+Add sorted SQL files under `migrations/` without transaction control. The runner
+locks the batch, verifies SHA-256 checksums and commits schema and ledger together.
+Keep applied files immutable. Run `npx wrangler deploy --dry-run --outdir dist`
+with Docker running to verify the Worker and both images locally.
 
 | Profile | Container contents and network |
 | --- | --- |
