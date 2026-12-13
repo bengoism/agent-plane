@@ -7,7 +7,7 @@ import { Effect } from "effect";
 import { ProvisionError } from "../src/errors.ts";
 import { encryptionKey, seal, newCredentials } from "../src/storage/crypto.ts";
 import { hash } from "../src/server/config.ts";
-import { migrate, type MigrationDatabase } from "../src/storage/migrate.ts";
+import { migrate, type MigrationDatabase, type MigrationTx } from "../src/storage/migrate.ts";
 import { runCli } from "./migrate.ts";
 
 interface Options {
@@ -70,6 +70,36 @@ function serialize(env: Record<string, string>) {
   return text;
 }
 
+async function configureRole(tx: MigrationTx, password: string, supplied: boolean) {
+  if (!/^[ -~]+$/.test(password)) fail("Expected a nonempty printable ASCII backend password");
+  const roles = await tx.query(`SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication
+    FROM pg_roles WHERE rolname='plane_backend'`);
+  if (roles[0] && Object.values(roles[0]).some(Boolean)) fail("Refusing to reuse a privileged backend role");
+  if (roles.length && !supplied) {
+    fail("Existing role requires the original bootstrap file or PLANE_BACKEND_PASSWORD");
+  }
+  // ALTER ... NOBYPASSRLS needs elevated privileges even when already false.
+  await tx.exec(`${roles.length ? "ALTER" : "CREATE"} ROLE plane_backend
+    LOGIN NOINHERIT ${roles.length ? "" : "NOBYPASSRLS"} PASSWORD '${verifier(password)}'`);
+  await tx.exec("GRANT agent_plane_admin, agent_plane_tenant TO plane_backend");
+  // Since PostgreSQL 16, NOINHERIT is only the default for *new* grants.
+  // Read optional columns through JSON to support older clusters as well.
+  const unsafe = await tx.query(`SELECT 1 FROM pg_auth_members m
+    JOIN pg_roles r ON r.oid = m.roleid WHERE m.member = 'plane_backend'::regrole AND (
+      r.rolname NOT IN ('agent_plane_admin', 'agent_plane_tenant') OR m.admin_option
+      OR (to_jsonb(m)->>'inherit_option')::boolean OR NOT (to_jsonb(m)->>'set_option')::boolean
+    )`);
+  if (unsafe.length) fail("Refusing unsafe backend role memberships");
+}
+
+// Compose owns its secrets. Never seed projects or publish another credentials file.
+export const bootstrapDatabase = Effect.fnUntraced(function*(database: MigrationDatabase, env: NodeJS.ProcessEnv) {
+  const password = env.PLANE_BACKEND_PASSWORD;
+  if (!password) return yield* new ProvisionError({ message: "Set PLANE_BACKEND_PASSWORD" });
+  yield* encryptionKey(env.ENCRYPTION_KEY ?? "").pipe(Effect.mapError(() => new ProvisionError({ message: "Invalid ENCRYPTION_KEY" })));
+  return yield* migrate(database, { bootstrap: tx => configureRole(tx, password, true) });
+});
+
 export const bootstrap = Effect.fnUntraced(function*(database: MigrationDatabase, options: Options) {
   const dir = dirname(options.out);
   const stage = yield* Effect.acquireRelease(Effect.tryPromise({
@@ -110,25 +140,7 @@ export const bootstrap = Effect.fnUntraced(function*(database: MigrationDatabase
 
   return yield* migrate(database, { bootstrap: async (tx, signal) => {
     if (JSON.stringify(await previous(options, signal)) !== JSON.stringify(saved)) fail("Bootstrap output changed");
-    if (!/^[ -~]+$/.test(password)) fail("Expected a nonempty printable ASCII backend password");
-    const roles = await tx.query(`SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication
-      FROM pg_roles WHERE rolname='plane_backend'`);
-    if (roles[0] && Object.values(roles[0]).some(Boolean)) fail("Refusing to reuse a privileged backend role");
-    if (roles.length && !saved.PLANE_BACKEND_PASSWORD && !options.password) {
-      fail("Existing role requires the original bootstrap file or PLANE_BACKEND_PASSWORD");
-    }
-    // ALTER ... NOBYPASSRLS needs elevated privileges even when already false.
-    await tx.exec(`${roles.length ? "ALTER" : "CREATE"} ROLE plane_backend
-      LOGIN NOINHERIT ${roles.length ? "" : "NOBYPASSRLS"} PASSWORD '${verifier(password)}'`);
-    await tx.exec("GRANT agent_plane_admin, agent_plane_tenant TO plane_backend");
-    // Since PostgreSQL 16, NOINHERIT is only the default for *new* grants.
-    // Read optional columns through JSON to support older clusters as well.
-    const unsafe = await tx.query(`SELECT 1 FROM pg_auth_members m
-      JOIN pg_roles r ON r.oid = m.roleid WHERE m.member = 'plane_backend'::regrole AND (
-        r.rolname NOT IN ('agent_plane_admin', 'agent_plane_tenant') OR m.admin_option
-        OR (to_jsonb(m)->>'inherit_option')::boolean OR NOT (to_jsonb(m)->>'set_option')::boolean
-      )`);
-    if (unsafe.length) fail("Refusing unsafe backend role memberships");
+    await configureRole(tx, password, !!(saved.PLANE_BACKEND_PASSWORD || options.password));
     if (!saved.ENCRYPTION_KEY && !options.encryptionKey &&
         (await tx.query("SELECT 1 FROM projects WHERE webhook_secret_enc IS NOT NULL OR provider_keys_enc IS NOT NULL LIMIT 1")).length) {
       fail("Existing encrypted projects require the original bootstrap file or ENCRYPTION_KEY");
@@ -152,6 +164,7 @@ export const bootstrap = Effect.fnUntraced(function*(database: MigrationDatabase
 
 if (import.meta.main) {
   await runCli(db => {
+    if (process.argv.length === 3 && process.argv[2] === "--database-only") return bootstrapDatabase(db, process.env);
     const { values } = parseArgs({ options: {
       out: { type: "string", default: join(homedir(), ".config/agent-plane/bootstrap.env") },
       projects: { type: "string", multiple: true }, force: { type: "boolean" },

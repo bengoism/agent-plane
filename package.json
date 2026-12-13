@@ -11,6 +11,7 @@
     "run:local": "node src/runner/cli.ts",
     "smoke:codex": "node scripts/smoke-codex-mcp.ts",
     "dev": "node src/server/dev.ts",
+    "start": "node src/server/self-host.ts",
     "db:migrate": "node scripts/migrate.ts",
     "db:status": "node scripts/migrate.ts --status",
     "db:bootstrap": "node scripts/bootstrap.ts"

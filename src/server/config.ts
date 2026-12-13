@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Effect, Schema as S } from "effect";
 import { ValidationError } from "../errors.ts";
-import { label, RunContract } from "../contracts/index.ts";
+import { type ContainerProfile, label, RunContract } from "../contracts/index.ts";
 import type { HarnessLayer } from "../runner/harness.ts";
 import type { ProjectRecord } from "../storage/index.ts";
 
@@ -9,9 +9,11 @@ export interface Options {
   encryptionKey: CryptoKey;
   platform?: { codexApiKey?: string; anthropicApiKey?: string };
   adapters: Partial<Record<"codex" | "claude-sdk", HarnessLayer>>;
+  containerProfiles?: readonly ContainerProfile[];
   managed?: HarnessLayer;
   adminToken?: string;
   localInspector?: boolean;
+  publicOrigin?: string;
   allowLocalWebhooks?: boolean;
 }
 

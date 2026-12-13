@@ -8,6 +8,7 @@ import type { NormalizedRunEvent, RunConfig } from "../src/contracts/index.ts";
 import { workerWebhooks } from "../src/worker/destination.ts";
 import { WebhookDispatcher } from "../src/server/dispatcher.ts";
 import { createContainerServer, relay } from "../src/runner/container-server.ts";
+import { HttpContainerHarnessLayer, runnerTransport } from "../src/runner/http-container-harness.ts";
 import { Harness, runHarness, type HarnessAdapter } from "../src/runner/harness.ts";
 import { CloudflareContainerHarnessLayer, type ContainerBinding } from "../src/worker/container-harness.ts";
 
@@ -35,7 +36,7 @@ async function setup(t: TestContext, run: HarnessAdapter["run"]) {
     } }),
   });
   const env = { RUNNER_SECRET: secret, STUDIO_HEAVY: binding("studio"), LIGHT_MCP: binding("light") };
-  return { env, url, paths };
+  return { env, url, paths, server: app.server };
 }
 
 test("internal runner authenticates both POST routes and cancels a partially received launch", async t => {
@@ -60,6 +61,23 @@ test("internal runner authenticates both POST routes and cancels a partially rec
   assert.equal(response.statusCode, 409);
   response.resume();
   assert.equal(launched, false);
+});
+
+test("a Docker cancel can arrive before launch without blocking the next turn", async t => {
+  let launched = 0;
+  const { url } = await setup(t, () => Effect.sync(() => {
+    launched++;
+    return { runId: config.runId, durationMs: 1, outcome: "completed" as const, usage: emptyUsage() };
+  }));
+  const runs = url + "/internal/runs";
+  const headers = { authorization: "Bearer " + secret, "x-runner-turn": crypto.randomUUID() };
+  const launch = () => fetch(runs, { method: "POST", headers, body: JSON.stringify(config) });
+  assert.equal((await fetch(runs + "/demo/cancel", { method: "POST", headers })).status, 204);
+  assert.equal((await launch()).status, 409);
+  assert.equal(launched, 0);
+  headers["x-runner-turn"] = crypto.randomUUID();
+  await (await launch()).text();
+  assert.equal(launched, 1);
 });
 
 test("Worker selects both profiles and consumes normalized NDJSON plus masked trace frames", async t => {
@@ -142,4 +160,47 @@ test("webhook relay gets only signed bytes and connects to the same validated IP
     Effect.provide(workerWebhooks({ STUDIO_HEAVY: binding, RUNNER_SECRET: secret }))));
   assert.equal(received.length, 2);
   assert.equal(received[0], received[1]);
+});
+
+test("shared HTTP runner masks BYOK traces and scopes cancellation to a single turn", async t => {
+  const apiKey = crypto.randomUUID();
+  const started = Promise.withResolvers<void>();
+  let released = 0;
+  const { url, server } = await setup(t, (ctx, emit) => Effect.gen(function*() {
+    assert.equal(ctx.apiKey, apiKey);
+    assert(!JSON.stringify(ctx.config).includes(apiKey));
+    yield* Effect.addFinalizer(() => Effect.sync(() => { released++; }));
+    if (ctx.config.prompt === "wait") {
+      started.resolve();
+      return yield* Effect.never;
+    }
+    ctx.trace?.({ value: apiKey, other: secret });
+    const summary = { runId: ctx.config.runId, durationMs: 1, outcome: "completed" as const, usage: emptyUsage() };
+    emit({ ...summary, type: "run.completed", ts: "", seq: 1 });
+    return summary;
+  }));
+  const requests: { turn: string; key?: string }[] = [];
+  server.on("request", req => requests.push({
+    turn: String(req.headers["x-runner-turn"]), key: req.headers["x-provider-api-key"]?.toString(),
+  }));
+  const trace: unknown[] = [];
+  const layer = HttpContainerHarnessLayer("codex", runnerTransport(secret, { "studio-heavy": url }));
+  const run = (prompt: string) => runHarness({ config: { ...config, prompt }, apiKey, trace: v => trace.push(v) },
+    () => {}).pipe(Effect.provide(layer));
+  assert.equal((await Effect.runPromise(run("first"))).outcome, "completed");
+  assert.deepEqual(trace, [{ value: "[redacted]", other: "[redacted]" }]);
+  assert.equal(released, 1);
+  const fiber = Effect.runFork(run("wait"));
+  await started.promise;
+  const [first, next] = requests;
+  assert(first && next && first.turn !== next.turn && next.key === apiKey);
+  const late = await fetch(url + "/internal/runs/demo/cancel", { method: "POST",
+    headers: { authorization: "Bearer " + secret, "x-runner-turn": first.turn } });
+  assert.equal(late.status, 204);
+  assert.equal(released, 1);
+  await Effect.runPromise(Fiber.interrupt(fiber));
+  assert.equal(released, 2);
+  assert.deepEqual(requests.at(-1), { turn: next.turn, key: undefined });
+  assert.equal((await Effect.runPromise(run("third"))).outcome, "completed");
+  assert.equal(released, 3);
 });

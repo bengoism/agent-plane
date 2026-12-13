@@ -27,7 +27,7 @@ export async function createControlServer(options: Options,
         method: req.method, headers, signal: controller.signal, duplex: "half",
         body: req.method === "GET" || req.method === "HEAD" ? undefined : Readable.toWeb(req) as BodyInit,
       };
-      const request = new Request("http://" + (host ?? "localhost") + req.url, init);
+      const request = new Request((options.publicOrigin ?? "http://" + (host ?? "localhost")) + req.url, init);
       const response = await app.fetch(request, local);
       res.writeHead(response.status, Object.fromEntries(response.headers));
       res.flushHeaders();

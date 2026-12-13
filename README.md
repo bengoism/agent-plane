@@ -69,6 +69,12 @@ A `202` response includes a `runId`. Open **Runs** to follow it. To compare
 with Codex, install Codex CLI 0.177.3, add a Codex API key to the same project
 and repeat with `"harness":"codex","model":"gpt-6.3-astra"`.
 
+## Self-host with Docker Compose
+
+Follow the [three-step setup](docs/self-host.md) to generate secrets, then
+run `docker compose up -d` for the Node API, Inspector, PostgreSQL and a
+private `light-mcp` runner. The optional `heavy` profile adds `studio-heavy`.
+
 ## API overview
 
 Send `Authorization: Bearer <key>`. Project keys scope requests to one tenant.
@@ -102,12 +108,9 @@ Client or Inspector
 - **Portable** — The router, orchestration, metering and runner protocol sit
   outside the Cloudflare adapters. PostgreSQL uses native row-level security
   with no Supabase dependency.
-- **Cloudflare** — `src/worker/` and `src/storage/r2-store.ts` account for
-  363 of 3,893 lines under `src/` (9.3%, including UI files in the total).
-  The supplied deployment uses a Durable Object, Hyperdrive, R2 and Containers.
-- **Self-hosting** — Node with SQLite runs out of the box. For PostgreSQL,
-  S3 or MinIO and per-turn Docker or Fly Machines, follow the
-  [adapter guide](docs/architecture.md#self-hosting-outside-cloudflare).
+- **Cloudflare** — The supplied deployment uses a Durable Object, Hyperdrive,
+  R2 and Containers. See [deployment options](docs/architecture.md#self-hosting-outside-cloudflare)
+  for other storage and runner configurations.
 
 ## Documentation
 

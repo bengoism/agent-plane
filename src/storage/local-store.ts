@@ -2,15 +2,15 @@ import { Context, Effect, Layer } from "effect";
 import { StorageError } from "../errors.ts";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { NormalizedRunEvent } from "../contracts/index.ts";
 import { type ProjectFilter, type ProjectRecord, type CleanupHandle, ControlPlaneStore, type Filters, type Run, TraceBlobStore } from "./index.ts";
-
+import { LocalBlobs } from "./disk-store.ts";
 import { projectRow } from "./project-row.ts";
 
+export { LocalBlobs };
+
 const sql = <A>(task: () => A) => Effect.try({ try: task, catch: () => new StorageError() });
-const file = <A>(task: () => Promise<A>) => Effect.tryPromise({ try: task, catch: () => new StorageError() });
 
 export class LocalStore implements ControlPlaneStore {
   private db: DatabaseSync;
@@ -136,32 +136,6 @@ export class LocalStore implements ControlPlaneStore {
       return this.db.prepare(`SELECT payload FROM events JOIN runs USING(id)
         WHERE id=? AND seq>? AND (? IS NULL OR project=?) ORDER BY seq LIMIT 200`)
         .all(id, after, project ?? null, project ?? null).map(row => JSON.parse(String(row.payload)));
-    });
-  }
-}
-
-export class LocalBlobs implements TraceBlobStore {
-  private directory: string;
-  constructor(directory: string) { this.directory = directory; }
-
-  private path(key: string) {
-    if (!/^[\w-]+\/[\w-]+\/raw\.ndjson\.gz$/.test(key)) throw new Error("Invalid key");
-    return join(this.directory, key);
-  }
-  put(key: string, gzip: Uint8Array) {
-    return file(async () => {
-      const path = this.path(key);
-      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-      await writeFile(path + ".tmp", gzip, { mode: 0o600 });
-      await rename(path + ".tmp", path);
-    });
-  }
-  get(key: string) {
-    return file(async () => {
-      try { return await readFile(this.path(key)); }
-      catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-      }
     });
   }
 }
