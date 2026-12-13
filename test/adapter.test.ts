@@ -1,0 +1,175 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { CodexHarnessAdapter } from "../src/runner/codex-adapter.ts";
+import type { NormalizedRunEvent, RunConfig } from "../src/contracts/index.ts";
+import { batch } from "./fixture.ts";
+
+const complete = `console.log(JSON.stringify({type:"turn.completed",usage:{
+  input_tokens:100,cached_input_tokens:10,output_tokens:1}}));`;
+const hang = 'setInterval(() => {}, 1000);';
+const prefix = `#!/usr/bin/env node
+import {readFileSync, readdirSync, statSync} from "node:fs";
+const args = process.argv.join(" ");
+const config = readFileSync("config.toml","utf8");
+const meter = config.match(/endpoint="([^"]+)"/)[1];
+const proxy = config.match(/url="([^"]+)"/)[1];
+const message = text => console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",id:"a",text}}));
+const prompt = readFileSync(0,"utf8");
+`;
+
+async function fixture(t: TestContext, source: string) {
+  const dir = await mkdtemp(join(tmpdir(), "fake-cli-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const exe = join(dir, "codex.mjs");
+  await writeFile(exe, prefix + source, { mode: 0o700 });
+  const config: RunConfig = {
+    runId: "test", harness: "codex", model: "gpt-6.3-astra", prompt: "only stdin",
+    containerProfile: "light-mcp",
+    mcpServers: [{ name: "test", url: "http://127.0.0.1:1", bearerToken: randomUUID() }],
+    budget: { maxUsd: 1, softWarnUsd: 0.8, timeoutMs: 5000 },
+  };
+  const events: NormalizedRunEvent[] = [];
+  const controller = new AbortController();
+  const run = (observe?: (e: NormalizedRunEvent) => void) =>
+    new CodexHarnessAdapter(exe).run({ config, signal: controller.signal }, e => {
+      events.push(e);
+      observe?.(e);
+    });
+  return { run, events, controller, config };
+}
+
+test("no parent secrets in child env/argv/home, unique proxy per server and cleanup", async t => {
+  const { config, events, run } = await fixture(t, `
+    if (prompt !== 'only stdin' || args.includes(prompt) || process.env.PARENT_SECRET ||
+        process.cwd() !== process.env.CODEX_HOME || readdirSync('.').sort().join() !== 'auth.json,config.toml' ||
+        args.includes('127.0.0.1') || (statSync('config.toml').mode & 0o777) !== 0o600 ||
+        (statSync('.').mode & 0o777) !== 0o700) process.exit(1);
+    const ports = [...config.matchAll(/127[.]0[.]0[.]1:([0-9]+)/g)].map(m=>m[1]);
+    message(JSON.stringify({args,env:process.env,home:process.cwd(),ports,config}));
+    ${complete}`);
+  const first = config.mcpServers[0]!;
+  config.mcpServers.push({ ...first, name: "two", bearerToken: randomUUID() });
+  process.env.PARENT_SECRET = first.bearerToken;
+  t.after(() => { delete process.env.PARENT_SECRET; });
+  const summary = await run();
+  assert.equal(summary.outcome, "completed");
+  assert.equal(summary.usage.costUsdNanos, 764000);
+  const event = events.find(e => e.type === "text");
+  assert(event?.type === "text");
+  const { home, args, env, ports, config: settings } = JSON.parse(event.text);
+  assert(!JSON.stringify({args,env}).includes("[redacted]"));
+  assert.equal(settings.match(/\[redacted\]/g).length, 3); // local URLs only
+  assert(!settings.includes("127.0.0.1"));
+  assert(!existsSync(home));
+  assert.equal(new Set(ports).size, 3);
+  for (const port of ports) await assert.rejects(fetch("http://127.0.0.1:" + port));
+  assert.deepEqual(events.map(e => e.seq), [1, 2, 3, 4]);
+  assert.equal(events.at(-1)?.type, "run.completed");
+});
+
+test("redacts secrets, Bearer and base64 in text and errors", async t => {
+  const { config, events, run } = await fixture(t, `
+    message("private-value header-value Bearer other " + "A".repeat(900));
+    console.log(JSON.stringify({type:"turn.failed",error:{message:"private-value"}}));`);
+  config.mcpServers[0]!.bearerToken = "private-value";
+  config.mcpServers[0]!.headers = { "X-Tenant": "header-value" };
+  assert.equal((await run()).outcome, "failed");
+  assert(!/private-value|header-value|other|AAAA/.test(JSON.stringify(events)));
+  assert(events.some(e => e.type === "error"));
+});
+
+test("OTLP warning once, JSONL reconciliation and budget stop even if CLI ignores TERM", async t => {
+  const { config, events, run } = await fixture(t, `
+    process.on('SIGTERM', () => message('TERM'));
+    await fetch(meter, {method:'POST', body: ${JSON.stringify(batch(50))}});
+    ${complete}
+    ${hang}`);
+  config.budget = { maxUsd: 0.000764, softWarnUsd: 0.0004, timeoutMs: 5000 };
+  const summary = await run();
+  assert.equal(summary.outcome, "budget.exceeded");
+  assert.equal(summary.usage.costUsdNanos, 764000);
+  assert.equal(events.filter(e => e.type === "budget.warning").length, 1);
+  assert.equal(events.filter(e => e.type === "budget.exceeded").length, 1);
+  assert(events.some(e => e.type === "text" && e.text === "TERM"));
+});
+
+test("OTLP stops an in-flight turn before JSONL, independently of timeout", async t => {
+  const { events, run } = await fixture(t, `
+    await fetch(meter, { method: 'POST', body: ${JSON.stringify(batch(125000))} });
+    ${hang}`);
+  assert.equal((await run()).outcome, "budget.exceeded");
+  assert.equal(events.at(-1)?.type, "run.completed");
+});
+
+test("abort kills a descendant that ignores TERM and disconnects stdio", async t => {
+  const { run, controller } = await fixture(t, `
+    import {spawn} from "node:child_process";
+    const child = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});process.send('ready');${hang}"],
+      {stdio:['ignore','ignore','ignore','ipc']});
+    child.once("message", () => message(String(child.pid)));
+    ${hang}`);
+  let pid = 0;
+  const summary = await run(e => {
+    if (e.type === "text") {
+      pid = Number(e.text);
+      controller.abort();
+    }
+  });
+  assert.equal(summary.outcome, "cancelled");
+  assert(pid > 0);
+  for (let i = 0; i < 50 && existsSync("/proc/" + pid); i++) await delay(20);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});
+
+test("timeout, pre-abort, missing executable, invalid JSONL and absent usage", async t => {
+  const slow = await fixture(t, hang);
+  slow.config.budget.timeoutMs = 100;
+  assert.equal((await slow.run()).outcome, "timeout");
+  slow.controller.abort();
+  assert.equal((await slow.run()).outcome, "cancelled");
+  const missing = await new CodexHarnessAdapter("/nonexistent/codex").run(
+    { config: slow.config, signal: new AbortController().signal }, () => {});
+  assert.equal(missing.outcome, "failed");
+  for (const script of ["console.log('invalid')", "message('no usage')"]) {
+    assert.equal((await (await fixture(t, script)).run()).outcome, "failed");
+  }
+});
+
+test("exact USD equality closes proxy before the TERM grace period", async t => {
+  const { run, events, config } = await fixture(t, `
+    process.on('SIGTERM', async () => {
+      try {
+        await fetch(proxy);
+        message("still open");
+      } catch {
+        message("closed");
+      }
+      process.exit(0);
+    });
+    console.log(JSON.stringify({type:"turn.completed",usage:{
+      input_tokens:123,cached_input_tokens:0,output_tokens:0}}));
+    ${hang}`);
+  config.budget = { maxUsd: 0.000984, softWarnUsd: 0.000984, timeoutMs: 3000 };
+  assert.equal((await run()).outcome, "budget.exceeded");
+  assert(events.some(e => e.type === "budget.warning"));
+  assert(events.some(e => e.type === "text" && e.text === "closed"));
+});
+
+test("cancellation still counts a final telemetry flush during TERM", async t => {
+  const { run, controller } = await fixture(t, `
+    process.on("SIGTERM", async () => {
+      await fetch(meter, { method: "POST", body: ${JSON.stringify(batch(200))} });
+      process.exit(0);
+    });
+    message("ready");
+    ${hang}`);
+  const summary = await run(e => { if (e.type === "text") controller.abort(); });
+  assert.equal(summary.outcome, "cancelled");
+  assert.equal(summary.usage.costUsdNanos, 1600000);
+});
