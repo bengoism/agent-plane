@@ -3,25 +3,8 @@ import { listen } from "./loopback.ts";
 import { HarnessError } from "../errors.ts";
 import { createServer } from "node:http";
 import { Effect, Schema as S } from "effect";
-import type { Tokens, Usage } from "../contracts/index.ts";
-import { priceUsdNanos } from "../contracts/pricing.ts";
-
-export function emptyUsage(): Usage {
-  return { inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, costUsdNanos: 0 };
-}
-
-export function addUsage(model: string, previous: Usage, delta: Tokens): Usage {
-  const amount = priceUsdNanos(model, delta);
-  const next = {
-    inputTokens: previous.inputTokens + delta.inputTokens,
-    cachedInputTokens: previous.cachedInputTokens + delta.cachedInputTokens,
-    cacheWriteInputTokens: previous.cacheWriteInputTokens + delta.cacheWriteInputTokens,
-    outputTokens: previous.outputTokens + delta.outputTokens,
-    costUsdNanos: previous.costUsdNanos + amount,
-  };
-  if (!Number.isSafeInteger(next.costUsdNanos)) throw new Error("Cost overflow");
-  return next;
-}
+import type { Tokens } from "../contracts/index.ts";
+export { emptyUsage, addUsage } from "../contracts/usage.ts";
 
 const record = S.Struct({
   observedTimeUnixNano: S.String,

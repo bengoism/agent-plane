@@ -14,6 +14,9 @@ export function priceUsdNanos(model: string, tokens: Tokens): number {
     case "claude-opus-5-5":
       rates = [4000, 200, 5000, 20000];
       break;
+    case "claude-sonnet-5-5":
+      rates = [2000, 100, 2500, 10000];
+      break;
     default:
       throw new Error("Unknown model");
   }

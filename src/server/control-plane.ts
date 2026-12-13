@@ -5,12 +5,12 @@ import { decode, type EventBody, type NormalizedRunEvent, type Outcome, type Run
   type RunSummary, type Usage } from "../contracts/index.ts";
 import { BudgetExceededError, ConflictError, HarnessError, RunTimeoutError, StorageError,
   UnavailableError, ValidationError } from "../errors.ts";
-import { emptyUsage } from "../runner/meter.ts";
+import { emptyUsage } from "../contracts/usage.ts";
 import { mask, redact } from "../runner/redact.ts";
 import { Harness, runHarness, type HarnessLayer, type RunError } from "../runner/harness.ts";
 import { ControlPlaneStore, TraceBlobStore, type CleanupHandle, type Run } from "../storage/index.ts";
 import { create, validateInput, type Options, type Project } from "./config.ts";
-import { WebhookDispatcher, type Notification } from "./webhooks.ts";
+import { WebhookDispatcher, type Notification } from "./dispatcher.ts";
 
 interface Job {
   run: Run;
@@ -42,8 +42,8 @@ function sanitize(event: EventBody, secrets: string[]) {
     [k, fields.includes(k) && typeof v === "string" ? mask(v, secrets) : v])) as EventBody;
 }
 
-const interrupted = Effect.fnUntraced(function*(store: ControlPlaneStore, id: string) {
-  const run = yield* store.get(id);
+const interrupted = Effect.fnUntraced(function*(store: ControlPlaneStore, id: string, project: string) {
+  const run = yield* store.get(id, project);
   if (!run || run.status !== "running") return;
   run.status = "failed";
   run.errorMessage = "Run interrupted";
@@ -52,13 +52,13 @@ const interrupted = Effect.fnUntraced(function*(store: ControlPlaneStore, id: st
     runId: run.id, usage: run.usage, outcome: "failed", durationMs: run.durationMs });
 });
 
-function cleanup(store: ControlPlaneStore, adapter: HarnessLayer | undefined, handle: CleanupHandle, interrupt: boolean) {
+function cleanup(store: ControlPlaneStore, adapter: HarnessLayer | undefined, handle: CleanupHandle, interrupt: boolean, project: string) {
   const { runId, session, vault } = handle;
   const close = Effect.gen(function*() {
     const harness = yield* Harness;
     if (!harness.closeSession) return yield* new HarnessError();
     yield* harness.closeSession(session, vault, interrupt);
-    yield* store.removeHandle(runId);
+    yield* store.removeHandle(runId, project);
   });
   return (adapter ? Effect.provide(close, adapter) : Effect.fail(new HarnessError())).pipe(
     Effect.catchCause(() => Effect.logWarning("Managed cleanup pending for run", runId)));
@@ -71,9 +71,9 @@ export const recover = Effect.fnUntraced(function*(projects: Project[]) {
     const run = yield* store.get(handle.runId);
     if (!run) continue;
     const adapter = projects.find(p => p.slug === run.project)?.adapters[run.harness];
-    yield* cleanup(store, adapter, handle, true);
+    yield* cleanup(store, adapter, handle, true, run.project);
   }
-  for (const run of yield* store.list({ status: "running" })) yield* interrupted(store, run.id);
+  for (const run of yield* store.list({ status: "running" })) yield* interrupted(store, run.id, run.project);
 });
 
 const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
@@ -89,7 +89,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
   function release(job: Job, interrupt: boolean) {
     const { run, adapter, vault } = job;
     if (!run.externalSessionId && !vault) return Effect.void;
-    return cleanup(store, adapter, { runId: run.id, session: run.externalSessionId ?? "", vault }, interrupt);
+    return cleanup(store, adapter, { runId: run.id, session: run.externalSessionId ?? "", vault }, interrupt, run.project);
   }
 
   const execute = Effect.fnUntraced(function*(job: Job) {
@@ -120,7 +120,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     }
 
     function update(usage: Usage) {
-      const next = cumulative(harness === "codex" ? base : emptyUsage(), usage);
+      const next = cumulative(harness !== "anthropic-managed" ? base : emptyUsage(), usage);
       if (next.costUsdNanos < run.usage.costUsdNanos) throw new Error("Usage regressed");
       if (next.costUsdNanos !== run.usage.costUsdNanos) {
         run.usage = next;
@@ -152,7 +152,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     }
 
     yield* store.append(run, { type: "run.started", harness, model, runId, seq: ++run.lastSeq, ts: run.startedAt });
-    const prior = harness === "codex" ? base.costUsdNanos : 0;
+    const prior = harness !== "anthropic-managed" ? base.costUsdNanos : 0;
     const turn = runHarness({
       config: { ...config, budget: {
         ...config.budget, maxUsd: (maxUsdNanos - prior) / 1e9,
@@ -160,9 +160,9 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
       } },
       secrets,
       session: run.externalSessionId ? { id: run.externalSessionId, vault: job.vault, usage: base } : undefined,
-      onVault: vault => store.saveHandle({ runId, session: "", vault }).pipe(
+      onVault: vault => store.saveHandle({ runId, session: "", vault }, run.project).pipe(
         Effect.tap(() => Effect.sync(() => { job.vault = vault; }))),
-      onSession: (id, vault) => store.saveHandle({ runId, session: id, vault }).pipe(
+      onSession: (id, vault) => store.saveHandle({ runId, session: id, vault }, run.project).pipe(
         Effect.tap(() => Effect.sync(() => { run.externalSessionId = id; job.vault = vault; }))),
       trace(raw) { job.trace.push(JSON.stringify(redact(raw, secrets)) + "\n"); },
     }, observe).pipe(
@@ -196,7 +196,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     const saved = yield* Effect.isSuccess(Effect.gen(function*() {
       const previous = first ? undefined : yield* blobs.get(run.traceBlobKey);
       const current = gzipSync(job.trace.join(""));
-      yield* blobs.put(run.traceBlobKey, previous ? Buffer.concat([previous, current]) : current);
+      yield* blobs.put(run.traceBlobKey, previous ? Buffer.concat([previous, current]) : current, secrets);
       job.trace = [];
     }));
     if (!saved) {
@@ -237,7 +237,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     job.cancelled = false;
     spawn(execute(job).pipe(Effect.catchCause(() => Effect.gen(function*() {
       jobs.delete(job.run.id);
-      yield* interrupted(store, job.run.id).pipe(Effect.ignore);
+      yield* interrupted(store, job.run.id, job.run.project).pipe(Effect.ignore);
       yield* release(job, true);
       yield* Effect.logWarning("Run persistence failed");
     }))));
@@ -287,7 +287,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     job.busy = true;
     if (job.expiry) yield* Fiber.interrupt(job.expiry);
     const { run, config } = job;
-    job.config = { ...config, prompt: run.harness === "codex"
+    job.config = { ...config, prompt: run.harness !== "anthropic-managed"
       ? config.prompt + "\n\nAssistant:\n" + (run.finalText ?? "") + "\n\nUser:\n" + text : text };
     run.status = "running";
     run.startedAt = new Date().toISOString();
@@ -325,7 +325,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     jobs.clear();
   }));
 
-  return { start, cancel, message, trace, active: (id: string) => !!jobs.get(id)?.busy };
+  return { start, cancel, message, trace, idle: FiberSet.awaitEmpty(pending), active: (id: string) => !!jobs.get(id)?.busy };
 });
 
 export class ControlPlane extends Context.Service<ControlPlane, Effect.Success<ReturnType<typeof makeControlPlane>>>()(

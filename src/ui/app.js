@@ -59,7 +59,7 @@ async function list() {
     if (current !== generation) return;
     if (!form.childElementCount) {
       for (const [k, title, values] of [
-        ["project", "Project", projects], ["harness", "Harness", ["codex", "anthropic-managed"]],
+        ["project", "Project", projects], ["harness", "Harness", ["codex", "claude-sdk", "anthropic-managed"]],
         ["status", "Status", statuses], ["evalGroupId", "Eval group"],
       ]) {
         const label = el("label", title);

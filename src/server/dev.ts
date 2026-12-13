@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { AnthropicManagedHarnessAdapter } from "../runner/anthropic-managed-adapter.ts";
-import { CodexHarnessAdapter } from "../runner/codex-adapter.ts";
+import { registry } from "../runner/registry.ts";
 import { LocalStoreLayer } from "../storage/local-store.ts";
 import { hash, type Project } from "./config.ts";
 import { createControlServer } from "./http.ts";
@@ -18,7 +18,7 @@ const projects = ["bengt", "zaga"].map((slug): Project => {
     mcpUrls: setting("MCP_URLS")?.split(","),
     webhookSecret: setting("WEBHOOK_SECRET"), webhookUrl: setting("WEBHOOK_URL"),
     adapters: {
-      codex: CodexHarnessAdapter.layer(),
+      ...registry,
       "anthropic-managed": apiKey && agentId && environmentId
         ? AnthropicManagedHarnessAdapter.layer({ apiKey, agentId, environmentId }) : undefined,
     },

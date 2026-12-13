@@ -8,7 +8,7 @@
     "verbatimModuleSyntax": true,
     "allowImportingTsExtensions": true,
     "noEmit": true,
-    "types": ["node"]
+    "types": ["node", "emscripten"]
   },
   "include": ["src", "test", "scripts"]
 }

@@ -1,0 +1,33 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agent-plane",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "minify": true,
+  "assets": {
+    "directory": "./src/ui", "binding": "ASSETS", "run_worker_first": true, "html_handling": "none"
+  },
+  "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "00000000000000000000000000000000" }],
+  "r2_buckets": [{ "binding": "TRACES_BUCKET", "bucket_name": "replace-me-private-traces" }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "CONTROL", "class_name": "ControlCoordinator" },
+      { "name": "STUDIO_HEAVY", "class_name": "StudioHeavyContainer" },
+      { "name": "LIGHT_MCP", "class_name": "LightMcpContainer" }
+    ]
+  },
+  "migrations": [{
+    "tag": "v1", "new_sqlite_classes": ["ControlCoordinator", "StudioHeavyContainer", "LightMcpContainer"]
+  }],
+  "containers": [
+    {
+      "class_name": "StudioHeavyContainer", "scheduling_policy": "durable_object",
+      "images": { "base": { "dockerfile": "./containers/studio-heavy/Dockerfile", "build_context": "." } }
+    },
+    {
+      "class_name": "LightMcpContainer", "scheduling_policy": "durable_object",
+      "images": { "base": { "dockerfile": "./containers/light-mcp/Dockerfile", "build_context": "." } }
+    }
+  ]
+}
