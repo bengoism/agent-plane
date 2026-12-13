@@ -18,7 +18,7 @@ export const runnerTransport = (secret: string, origins: Partial<Record<Containe
   target({ containerProfile }) {
     const origin = Object.hasOwn(origins, containerProfile) ? origins[containerProfile] : undefined;
     // Follow-ups reuse a run ID on the same long-lived server.
-    return origin ? { origin, turn: crypto.randomUUID(), fetch: request => fetch(request, { redirect: "error" }) } : undefined;
+    return origin ? { origin, turn: crypto.randomUUID(), fetch: request => fetch(request, { redirect: "manual" }) } : undefined;
   },
 });
 

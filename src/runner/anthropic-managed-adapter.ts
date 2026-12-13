@@ -49,7 +49,7 @@ export class AnthropicManagedHarnessAdapter implements HarnessAdapter {
     Effect.tryPromise({
       try: async signal => {
         const response = await (this.options.fetch ?? fetch)("https://api.anthropic.com/v1/" + path, {
-          method, signal, redirect: "error", body: JSON.stringify(body),
+          method, signal, redirect: "manual", body: JSON.stringify(body),
           headers: {
             "x-api-key": this.options.apiKey, "anthropic-version": "2023-06-01",
             "anthropic-beta": "managed-agents-2026-04-01", "content-type": "application/json",
