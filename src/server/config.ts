@@ -1,8 +1,9 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { z } from "zod";
-import { RunContract } from "../contracts/index.ts";
-import type { HarnessAdapter } from "../runner/harness.ts";
-import type { ControlPlaneStore, Harness, TraceBlobStore } from "../storage/index.ts";
+import { Effect, Schema as S } from "effect";
+import { ValidationError } from "../errors.ts";
+import { label, RunContract } from "../contracts/index.ts";
+import type { HarnessLayer } from "../runner/harness.ts";
+import type { Harness } from "../storage/index.ts";
 import { mask } from "../runner/redact.ts";
 
 export interface Project {
@@ -12,12 +13,10 @@ export interface Project {
   mcpUrls?: string[];
   webhookUrl?: string;
   webhookSecret?: string;
-  adapters: Partial<Record<Harness, HarnessAdapter>>;
+  adapters: Partial<Record<Harness, HarnessLayer>>;
 }
 
 export interface Options {
-  store: ControlPlaneStore;
-  blobs: TraceBlobStore;
   projects: Project[];
   adminToken?: string;
   localInspector?: boolean;
@@ -32,37 +31,33 @@ export function authenticate(token: string, projects: Project[]) {
   return token ? project : undefined;
 }
 
-export class ApiError extends Error {
-  status: number;
-  constructor(status: number, message: string) { super(message); this.status = status; }
-}
-
-export const label = z.string().regex(/^[\w-]{1,80}$/);
-export const message = z.strictObject({ text: z.string().trim().min(1) });
+const fields = RunContract.fields;
+export const message = S.Struct({ text: fields.prompt });
 const money = (usd: number) => Number.isSafeInteger(Math.round(usd * 1e9)) && Math.round(usd * 1e9) / 1e9 === usd;
-export const create = z.strictObject({
-  harness: z.enum(["codex", "anthropic-managed"]),
-  model: z.enum(["gpt-6.3-astra", "claude-opus-5-5"]),
-  profile: RunContract.shape.containerProfile.optional(),
-  prompt: message.shape.text,
-  mcpServers: RunContract.shape.mcpServers.max(16).default([]),
-  budget: RunContract.shape.budget.refine(b => money(b.maxUsd) && money(b.softWarnUsd)),
-  metadata: z.record(z.string(), z.json()).default({}),
-  evalGroupId: label.optional(),
-  webhookUrl: z.url().max(2048).optional(),
-}).refine(v => (v.harness === "codex") === (v.model === "gpt-6.3-astra"))
-  .refine(v => v.harness === "codex" || (Math.round(v.budget.maxUsd * 100) / 100 === v.budget.maxUsd &&
-    v.mcpServers.every(s => !Object.keys(s.headers ?? {}).length)))
-  .refine(v => new Set(v.mcpServers.map(s => s.name)).size === v.mcpServers.length)
-  .refine(v => v.mcpServers.every(s => Object.keys(s.headers ?? {}).length <= 8));
+export const create = S.Struct({
+  harness: S.Literals(["codex", "anthropic-managed"]),
+  model: S.Literals(["gpt-6.3-astra", "claude-opus-5-5"]),
+  profile: S.optionalKey(fields.containerProfile),
+  prompt: fields.prompt,
+  mcpServers: fields.mcpServers.check(S.isMaxLength(16)).pipe(S.withDecodingDefaultKey(Effect.succeed([]))),
+  budget: fields.budget.check(S.makeFilter(b => money(b.maxUsd) && money(b.softWarnUsd))),
+  metadata: S.JsonObject.pipe(S.withDecodingDefaultKey(Effect.succeed({}))),
+  evalGroupId: S.optionalKey(label),
+  webhookUrl: S.optionalKey(S.Trim.check(S.isMaxLength(2048), S.makeFilter(v => URL.canParse(v)))),
+}).check(
+  S.makeFilter(v => (v.harness === "codex") === (v.model === "gpt-6.3-astra")),
+  S.makeFilter(v => v.harness === "codex" || (Math.round(v.budget.maxUsd * 100) / 100 === v.budget.maxUsd &&
+    v.mcpServers.every(s => !Object.keys(s.headers ?? {}).length))),
+  S.makeFilter(v => v.mcpServers.every(s => Object.keys(s.headers ?? {}).length <= 8)),
+);
 
-export function validateInput(input: z.infer<typeof create>, project: Project, secrets: string[]) {
+export const validateInput = Effect.fnUntraced(function*(input: typeof create.Type, project: Project, secrets: string[]) {
   if (input.evalGroupId && mask(input.evalGroupId, secrets) !== input.evalGroupId) {
-    throw new ApiError(400, "Invalid eval group");
+    return yield* new ValidationError({ message: "Invalid eval group" });
   }
   for (const server of input.mcpServers) {
     if (!server.url.startsWith("https://") || !project.mcpUrls?.includes(server.url)) {
-      throw new ApiError(400, "Unconfigured MCP URL");
+      return yield* new ValidationError({ message: "Unconfigured MCP URL" });
     }
   }
-}
+});

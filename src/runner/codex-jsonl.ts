@@ -1,34 +1,34 @@
-import { z } from "zod";
+import { Effect, Schema as S } from "effect";
 import type { EventBody, Tokens } from "../contracts/index.ts";
 
-const count = z.int().nonnegative();
-const envelope = z.object({
-  type: z.string(),
-  usage: z.object({
+const count = S.Int.check(S.isGreaterThanOrEqualTo(0));
+const envelope = S.Struct({
+  type: S.String,
+  usage: S.Struct({
     input_tokens: count,
     cached_input_tokens: count,
-    cache_write_input_tokens: count.default(0),
+    cache_write_input_tokens: count.pipe(S.withDecodingDefaultKey(Effect.succeed(0))),
     output_tokens: count,
-  }).nullish(),
-  error: z.object({ message: z.string() }).nullish(),
-  item: z.object({
-    id: z.string(),
-    type: z.string(),
-    tool: z.string().optional(),
-    server: z.string().optional(),
-    status: z.string().optional(),
-    text: z.string().optional(),
-    error: z.unknown().optional(),
-    arguments: z.unknown().optional(),
-    result: z.unknown().optional(),
-    changes: z.array(z.object({ path: z.string() })).optional(),
-  }).optional(),
+  }).pipe(S.NullOr, S.optionalKey),
+  error: S.Struct({ message: S.String }).pipe(S.NullOr, S.optionalKey),
+  item: S.Struct({
+    id: S.String,
+    type: S.String,
+    tool: S.optionalKey(S.String),
+    server: S.optionalKey(S.String),
+    status: S.optionalKey(S.String),
+    text: S.optionalKey(S.String),
+    error: S.optionalKey(S.Unknown),
+    arguments: S.optionalKey(S.Unknown),
+    result: S.optionalKey(S.Unknown),
+    changes: S.Array(S.Struct({ path: S.String })).pipe(S.optionalKey),
+  }).pipe(S.optionalKey),
 });
 
 export function codexParser(emit: (event: EventBody) => void, finishTurn: (tokens: Tokens) => void, preview?: (value: unknown) => string) {
   const starts = new Map<string, number>();
   return (line: string) => {
-    const { type, usage, item, error } = envelope.parse(JSON.parse(line));
+    const { type, usage, item, error } = S.decodeUnknownSync(envelope)(JSON.parse(line));
     switch (type) {
       case "turn.started":
         return emit({ type: "status", state: "running" });

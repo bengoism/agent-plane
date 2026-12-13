@@ -1,3 +1,5 @@
+import { Deferred, Effect, Fiber } from "effect";
+import { TestClock } from "effect/testing";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
@@ -28,20 +30,20 @@ async function fixture(t: TestContext, source: string) {
   t.after(() => rm(dir, { recursive: true, force: true }));
   const exe = join(dir, "codex.mjs");
   await writeFile(exe, prefix + source, { mode: 0o700 });
-  const config: RunConfig = {
+  const config = {
     runId: "test", harness: "codex", model: "gpt-6.3-astra", prompt: "only stdin",
     containerProfile: "light-mcp",
-    mcpServers: [{ name: "test", url: "http://127.0.0.1:1", bearerToken: randomUUID() }],
+    mcpServers: [{ name: "test", url: "http://127.0.0.1:1", bearerToken: String(randomUUID()), headers: undefined as Record<string, string> | undefined }],
     budget: { maxUsd: 1, softWarnUsd: 0.8, timeoutMs: 5000 },
-  };
+  } satisfies RunConfig;
   const events: NormalizedRunEvent[] = [];
   const controller = new AbortController();
   const run = (observe?: (e: NormalizedRunEvent) => void) =>
-    new CodexHarnessAdapter(exe).run({ config, signal: controller.signal }, e => {
+    Effect.runPromise(new CodexHarnessAdapter(exe).run({ config, signal: controller.signal }, e => {
       events.push(e);
       observe?.(e);
-    });
-  return { run, events, controller, config };
+    }));
+  return { run, events, controller, config, exe };
 }
 
 test("no parent secrets in child env/argv/home, unique proxy per server and cleanup", async t => {
@@ -133,8 +135,8 @@ test("timeout, pre-abort, missing executable, invalid JSONL and absent usage", a
   assert.equal((await slow.run()).outcome, "timeout");
   slow.controller.abort();
   assert.equal((await slow.run()).outcome, "cancelled");
-  const missing = await new CodexHarnessAdapter("/nonexistent/codex").run(
-    { config: slow.config, signal: new AbortController().signal }, () => {});
+  const missing = await Effect.runPromise(new CodexHarnessAdapter("/nonexistent/codex").run(
+    { config: slow.config, signal: new AbortController().signal }, () => {}));
   assert.equal(missing.outcome, "failed");
   for (const script of ["console.log('invalid')", "message('no usage')"]) {
     assert.equal((await (await fixture(t, script)).run()).outcome, "failed");
@@ -180,4 +182,41 @@ test("full masked Codex text survives beyond the preview limit", async t => {
   const event = events.find(e => e.type === "text");
   assert(event?.type === "text" && event.text.length > 6000);
   assert.match(event.text, /\[redacted\] end$/);
+});
+
+test("Fiber.interrupt awaits process exit, closes both listeners and removes CODEX_HOME", async t => {
+  const { config, exe } = await fixture(t, `
+    process.on("SIGTERM", () => process.exit(0));
+    message(JSON.stringify({ pid: process.pid, home: process.cwd(),
+      ports: [new URL(meter).port, new URL(proxy).port] }));
+    ${hang}`);
+  let ready: { pid: number; home: string; ports: string[] } | undefined;
+  const fiber = Effect.runFork(new CodexHarnessAdapter(exe).run({ config }, event => {
+    if (event.type === "text") ready = JSON.parse(event.text);
+  }));
+  try { await t.waitFor(() => assert(ready)); }
+  finally { await Effect.runPromise(Fiber.interrupt(fiber)); }
+  assert(ready);
+  assert(!existsSync(ready.home));
+  const { pid } = ready;
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  for (const port of ready.ports) await assert.rejects(fetch("http://127.0.0.1:" + port));
+});
+
+test("the first stop wins when a deadline expires during budget cleanup", { timeout: 5000 }, async t => {
+  const { config, exe } = await fixture(t, `
+    process.on("SIGTERM", () => message("terminating"));
+    ${complete}
+    ${hang}`);
+  config.budget = { maxUsd: 0.000764, softWarnUsd: 0.0004, timeoutMs: 200 };
+  const summary = await Effect.runPromise(Effect.gen(function*() {
+    const term = yield* Deferred.make<void>();
+    const fiber = yield* Effect.forkChild(new CodexHarnessAdapter(exe).run({ config }, event => {
+      if (event.type === "text" && event.text === "terminating") Deferred.doneUnsafe(term, Effect.void);
+    }));
+    yield* Deferred.await(term);
+    yield* TestClock.adjust(600);
+    return yield* Fiber.join(fiber);
+  }).pipe(Effect.provide(TestClock.layer())));
+  assert.equal(summary.outcome, "budget.exceeded");
 });

@@ -1,3 +1,6 @@
+import { Effect, Layer } from "effect";
+import { StorageError } from "../src/errors.ts";
+import { ControlPlaneStore, TraceBlobStore } from "../src/storage/index.ts";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
@@ -7,7 +10,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { gunzipSync } from "node:zlib";
 import { createServer } from "node:http";
-import type { HarnessAdapter, RunContext, Emit } from "../src/runner/harness.ts";
+import { Harness, type HarnessAdapter, type RunContext, type Emit } from "../src/runner/harness.ts";
 import type { EventBody, NormalizedRunEvent } from "../src/contracts/index.ts";
 import { emptyUsage } from "../src/runner/meter.ts";
 import { AnthropicManagedHarnessAdapter } from "../src/runner/anthropic-managed-adapter.ts";
@@ -26,8 +29,8 @@ const secrets = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
 const unsafe = ["bengt_run_synthetic", "zaga_run_synthetic", "sk-fake", "A".repeat(300), ...secrets,
   "Bearer opaque", "Authorization: Basic private", "x-api-key=hidden-value"].join("\n");
 
-async function execute(ctx: RunContext, emit: Emit) {
-  const { config, signal } = ctx;
+const execute = Effect.fnUntraced(function*(ctx: RunContext, emit: Emit) {
+  const { config } = ctx;
   const { runId, prompt } = config;
   const send = (body: EventBody) => emit({ runId, ts: "", seq: 1, ...body });
   ctx.trace?.({ type: "raw.test", text: unsafe, nested: { apiKey: "unlisted", authorization: "opaque" } });
@@ -35,24 +38,27 @@ async function execute(ctx: RunContext, emit: Emit) {
   send({ type: "tool.started", callId: "t", tool: "inspect" });
   send({ type: "tool.completed", callId: "t", tool: "inspect", durationMs: 42, ok: true });
   if (prompt === "fail") throw new Error(unsafe);
-  if (prompt === "wait" && !signal.aborted) await once(signal, "abort");
+  if (prompt === "wait") yield* Effect.never;
   send({ type: "text", text: "Result for " + prompt });
   send({ type: "usage", usage });
   return { runId, outcome: "completed" as const, durationMs: 42, usage };
-}
+});
 
 async function setup(t: TestContext, local = false, run: HarnessAdapter["run"] = execute) {
   const directory = await mkdtemp(join(tmpdir(), "plane-test-"));
   const store = new LocalStore(directory);
   const blobs = new LocalBlobs(directory);
   const bengt = secrets[0]!, zaga = randomUUID(), admin = secrets[1]!;
+  const managedAdapter: HarnessAdapter = { kind: "anthropic-managed", run };
   const projects = [bengt, zaga].map((key, i): Project => ({
     slug: i ? "zaga" : "bengt", defaultProfile: i ? "light-mcp" : "studio-heavy",
     apiKeyHash: hash(key), webhookSecret: secrets[2], mcpUrls: ["https://example.test/mcp"],
-    adapters: { codex: { kind: "codex", run }, "anthropic-managed": { kind: "anthropic-managed", run } },
+    adapters: { codex: Layer.succeed(Harness, { kind: "codex", run }),
+      "anthropic-managed": Layer.succeed(Harness, managedAdapter) },
   }));
-  const app = createControlServer({ store, blobs, projects, allowLocalWebhooks: local,
-    adminToken: local ? undefined : admin, localInspector: local });
+  const app = await createControlServer({ projects, allowLocalWebhooks: local,
+    adminToken: local ? undefined : admin, localInspector: local },
+    Layer.merge(Layer.succeed(ControlPlaneStore, store), Layer.succeed(TraceBlobStore, blobs)));
   app.server.listen(0, "127.0.0.1");
   await once(app.server, "listening");
   const addr = app.server.address();
@@ -80,7 +86,7 @@ async function setup(t: TestContext, local = false, run: HarnessAdapter["run"] =
     return (await result.text()).split("\n").filter(l => l.startsWith("data: "))
       .map(line => JSON.parse(line.slice(6)) as NormalizedRunEvent);
   }
-  return { base, call, start, events, store, blobs, projects, directory, bengt, zaga, admin };
+  return { base, call, start, events, store, blobs, projects, directory, bengt, zaga, admin, managedAdapter, app };
 }
 
 test("project auth covers every run path, filters and eval groups, separate admin identity", async t => {
@@ -157,7 +163,7 @@ test("multi-turn reuses context, aggregates time, trace and exact cost, stops at
   const trace = gunzipSync(await (await call(path + "/trace")).arrayBuffer()).toString();
   assert.equal(trace.trim().split("\n").length, 2);
   const persisted = new LocalStore(directory);
-  try { assert.deepEqual(await persisted.events(result.id, 0), all); }
+  try { assert.deepEqual(await Effect.runPromise(persisted.events(result.id, 0)), all); }
   finally { persisted.close(); }
 });
 
@@ -172,7 +178,7 @@ test("credentials, images and nested secrets stay out of SQLite, events, traces 
   assert(errors.some(e => e.type === "error"));
   const trace = gunzipSync(await (await call(path + "/trace")).arrayBuffer()).toString();
   assert.match(trace, /raw.test/);
-  const data = JSON.stringify([trace, all, errors, await store.list({})]);
+  const data = JSON.stringify([trace, all, errors, await Effect.runPromise(store.list({}))]);
   assert.match(data, /redacted/);
   for (const value of [...secrets, "bengt_run_", "zaga_run_", "sk-fake", "AAAA", "opaque", "private", "unlisted", "hidden-value"]) {
     assert(!data.includes(value), value);
@@ -224,7 +230,7 @@ test("warning, completion, exceeded and failure reach the configured webhook", a
   const { start, events } = await setup(t, true);
   await events(await start({ ...spec, webhookUrl, budget: { ...spec.budget, maxUsd: 0.5 } }));
   await events(await start({ ...spec, webhookUrl, prompt: "fail" }));
-  await t.waitFor(() => types.length === 4, { timeout: 3000 });
+  await t.waitFor(() => assert.equal(types.length, 4), { timeout: 3000 });
   assert.deepEqual(types.sort(), ["budget.exceeded", "budget.warning", "run.completed", "run.failed"]);
 });
 
@@ -232,12 +238,12 @@ test("a failed terminal write recovers from the durable sequence and ends SSE", 
   const { store, start, events, call } = await setup(t);
   const append = store.append.bind(store);
   let failed = false;
-  store.append = async (run, event) => {
+  store.append = (run, event) => {
     if (!failed && event.type === "run.completed") {
       failed = true;
-      throw new Error("transient storage failure");
+      return Effect.fail(new StorageError());
     }
-    await append(run, event);
+    return append(run, event);
   };
   const path = await start();
   const last = (await events(path)).at(-1);
@@ -249,7 +255,7 @@ test("cancel during trace commit is rejected once the runner has finished", asyn
   const { start, blobs, call, bengt, events } = await setup(t);
   const block = Promise.withResolvers<void>();
   const started = Promise.withResolvers<void>();
-  blobs.put = async () => { started.resolve(); await block.promise; };
+  blobs.put = () => Effect.promise(async () => { started.resolve(); await block.promise; });
   const path = await start();
   await started.promise;
   try { assert.equal((await call(path + "/cancel", bengt, {})).status, 409); }
@@ -258,11 +264,11 @@ test("cancel during trace commit is rejected once the runner has finished", asyn
 });
 
 test("managed sessions persist private cleanup handles and recover across a process restart", async t => {
-  const f = await setup(t, false, async (ctx, emit) => {
-    await ctx.onVault!("vlt_test");
-    await ctx.onSession!("sesn_test", "vlt_test");
-    return execute(ctx, emit);
-  });
+  const f = await setup(t, false, Effect.fnUntraced(function*(ctx: RunContext, emit: Emit) {
+    yield* ctx.onVault!("vlt_test");
+    yield* ctx.onSession!("sesn_test", "vlt_test");
+    return yield* execute(ctx, emit);
+  }));
   const path = await f.start(managed);
   await f.events(path);
   const run = await (await f.call(path)).json();
@@ -270,26 +276,26 @@ test("managed sessions persist private cleanup handles and recover across a proc
   assert(!JSON.stringify(run).includes("vlt_test"));
   const reopened = new LocalStore(f.directory);
   const calls: unknown[] = [];
-  f.projects[0]!.adapters["anthropic-managed"]!.closeSession = async (...args) => { calls.push(args); };
+  f.managedAdapter.closeSession = (...args) => Effect.sync(() => { calls.push(args); });
   try {
-    assert.equal((await reopened.handles()).length, 1);
-    await recover({ projects: f.projects, blobs: f.blobs, store: reopened });
+    assert.equal((await Effect.runPromise(reopened.handles())).length, 1);
+    await Effect.runPromise(recover(f.projects).pipe(Effect.provideService(ControlPlaneStore, reopened)));
     assert.deepEqual(calls, [["sesn_test", "vlt_test", true]]);
-    assert.deepEqual(await reopened.handles(), []);
+    assert.deepEqual(await Effect.runPromise(reopened.handles()), []);
   } finally { reopened.close(); }
 });
 
 test("failed provisioning revokes the stored vault before publishing a failed run", async t => {
-  const f = await setup(t, false, async ctx => {
-    await ctx.onVault!("vlt_partial");
+  const f = await setup(t, false, Effect.fnUntraced(function*(ctx: RunContext) {
+    yield* ctx.onVault!("vlt_partial");
     throw new Error("session setup failed");
-  });
+  }));
   const calls: unknown[] = [];
-  f.projects[0]!.adapters["anthropic-managed"]!.closeSession = async (...args) => { calls.push(args); };
+  f.managedAdapter.closeSession = (...args) => Effect.sync(() => { calls.push(args); });
   const path = await f.start(managed);
   await f.events(path);
   assert.deepEqual(calls, [["", "vlt_partial", true]]);
-  assert.deepEqual(await f.store.handles(), []);
+  assert.deepEqual(await Effect.runPromise(f.store.handles()), []);
   assert.equal((await (await f.call(path)).json()).status, "failed");
 });
 
@@ -299,7 +305,7 @@ test("HTTP → managed session → follow-up → interrupt keeps one session, on
   const calls: string[] = [];
   let turn = 0;
   const snapshot = { input_tokens: 100, output_tokens: 10 };
-  projects[0]!.adapters["anthropic-managed"] = new AnthropicManagedHarnessAdapter({
+  projects[0]!.adapters["anthropic-managed"] = AnthropicManagedHarnessAdapter.layer({
     apiKey: randomUUID(), agentId: "agent_test", environmentId: "env_test", pollMs: 5,
     fetch: async (target, init) => {
       const { pathname } = new URL(String(target));
@@ -336,7 +342,7 @@ test("HTTP → managed session → follow-up → interrupt keeps one session, on
   assert.equal(first.filter(e => e.type === "text").length, 1);
   assert.equal((await call(path + "/messages", bengt, { text: "second" })).status, 202);
   await started.promise;
-  await t.waitFor(async () => (await (await call(path)).json()).usage.outputTokens === 20);
+  await t.waitFor(async () => assert.equal((await (await call(path)).json()).usage.outputTokens, 20));
   assert.equal((await call(path + "/cancel", bengt, {})).status, 202);
   const next = await events(path, first.length);
   assert(!next.some(e => e.type === "text"));
@@ -346,5 +352,80 @@ test("HTTP → managed session → follow-up → interrupt keeps one session, on
   assert.equal(calls.filter(c => c === "POST /v1/sessions").length, 1);
   assert.equal(calls.filter(c => c === "user.message").length, 2);
   assert.deepEqual(calls.slice(-3), ["user.interrupt", "POST /v1/sessions/sesn_test/archive", "DELETE /v1/vaults/vlt_test"]);
-  assert.deepEqual(await store.handles(), []);
+  assert.deepEqual(await Effect.runPromise(store.handles()), []);
+});
+
+test("shutdown awaits scoped harness cleanup and persists cancellation even with a live SSE client", async t => {
+  const order: string[] = [];
+  const { app, start, call, store } = await setup(t, false, () => Effect.gen(function*() {
+    yield* Effect.acquireRelease(Effect.sync(() => order.push("start")),
+      () => Effect.sleep(10).pipe(Effect.andThen(Effect.sync(() => { order.push("released"); }))));
+    return yield* Effect.never;
+  }));
+  const path = await start();
+  await t.waitFor(() => assert(order.length > 0));
+  const response = await call(path + "/events");
+  assert.equal(response.status, 200);
+  await app.close();
+  assert.deepEqual(order, ["start", "released"]);
+  const run = await Effect.runPromise(store.get(path.split("/").at(-1)!));
+  assert.equal(run?.status, "cancelled");
+  assert.equal(run?.lastSeq, 2);
+});
+
+test("SSE disconnect interrupts a blocked store read and leaves the worker running", async t => {
+  const { start, call, store } = await setup(t);
+  const path = await start({ ...spec, prompt: "wait" });
+  let reading = false, released = false;
+  store.events = () => Effect.gen(function*() {
+    reading = true;
+    return yield* Effect.never.pipe(Effect.ensuring(Effect.sync(() => { released = true; })));
+  });
+  const response = await call(path + "/events");
+  await t.waitFor(() => assert(reading));
+  await response.body!.cancel();
+  await t.waitFor(() => assert(released));
+  assert.equal((await (await call(path)).json()).status, "running");
+});
+
+test("control plane enforces the deadline on a plug-in and awaits its scoped release", async t => {
+  let released = false;
+  const { start, events } = await setup(t, false, () => Effect.gen(function*() {
+    yield* Effect.addFinalizer(() => Effect.sync(() => { released = true; }));
+    return yield* Effect.never;
+  }));
+  const path = await start({ ...spec, budget: { ...spec.budget, timeoutMs: 100 } });
+  const last = (await events(path)).at(-1);
+  assert(last?.type === "run.completed" && last.outcome === "timeout");
+  assert(released);
+});
+
+test("HTTP hides schema inputs, storage failures and unexpected defects", async t => {
+  const { call, bengt, store } = await setup(t);
+  const invalid = await call("/v1/runs", bengt, { ...spec, budget: { ...spec.budget, extra: unsafe } });
+  assert.equal(invalid.status, 400);
+  assert.deepEqual(await invalid.json(), { error: "Invalid request" });
+  for (const failure of [Effect.fail(new StorageError()), Effect.die(new Error(unsafe))]) {
+    store.list = () => failure;
+    const response = await call("/v1/runs");
+    assert.equal(response.status, 500);
+    assert.deepEqual(await response.json(), { error: "Internal error" });
+  }
+});
+
+test("HTTP preserves request size, content type, signing and availability errors", async t => {
+  const { call, bengt, projects } = await setup(t);
+  const post = (body: unknown, headers = {}) => call("/v1/runs", bengt, body, headers);
+  const check = async (response: Response, status: number, error: string) => {
+    assert.equal(response.status, status);
+    assert.deepEqual(await response.json(), { error });
+  };
+  await check(await post(spec, { "content-type": "text/plain" }), 415, "Expected JSON");
+  await check(await post({ ...spec, prompt: "x".repeat(512_000) }), 413, "Request too large");
+  const hook = { ...spec, webhookUrl: "https://127.0.0.1" };
+  await check(await post(hook), 400, "Invalid webhook destination");
+  delete projects[0]!.webhookSecret;
+  await check(await post(hook), 400, "Webhook signing unavailable");
+  delete projects[0]!.adapters.codex;
+  await check(await post(spec), 503, "Harness unavailable");
 });

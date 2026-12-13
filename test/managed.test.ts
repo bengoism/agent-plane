@@ -1,3 +1,5 @@
+import { Effect } from "effect";
+import { StorageError } from "../src/errors.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -40,8 +42,8 @@ function fixture(respond: (call: Call) => unknown) {
     },
   });
   function run(patch: Partial<RunContext> = {}) {
-    return adapter.run({ config, signal: controller.signal, trace: value => raw.push(value), ...patch },
-      e => events.push(e));
+    return Effect.runPromise(adapter.run({ config, signal: controller.signal, trace: value => raw.push(value), ...patch },
+      e => events.push(e)));
   }
   return { calls, events, raw, run, controller, adapter };
 }
@@ -66,7 +68,7 @@ test("Managed Agents vault, session cap, pagination, nullable tool events, cache
     if (call.path.includes("events?")) return { data: first, next_page: "two" };
   });
   let handle = "";
-  const result = await run({ async onSession(id, vault) { handle = [id, vault].join("/"); } });
+  const result = await run({ onSession: (id, vault) => Effect.sync(() => { handle = [id, vault].join("/"); }) });
   assert.equal(handle, "sesn_test/vlt_test");
   assert.equal(result.outcome, "completed");
   assert.deepEqual(result.usage, { inputTokens: 21, outputTokens: 3, cachedInputTokens: 4,
@@ -91,7 +93,7 @@ test("Managed Agents vault, session cap, pagination, nullable tool events, cache
   assert.equal(calls.filter(c => c.path === "/v1/sessions").length, 1);
   assert(calls.some(c => JSON.stringify(c.body)?.includes("again")));
   assert.equal(events.filter(e => e.type === "budget.warning").length, 1);
-  await adapter.closeSession("sesn_test", "vlt_test");
+  await Effect.runPromise(adapter.closeSession("sesn_test", "vlt_test"));
   assert.equal(calls.at(-1)?.method, "DELETE");
 });
 
@@ -156,8 +158,8 @@ test("vault recovery handle is durable before credentials, session handle before
     if (call.path.includes("events?")) return { data: [message, idle] };
   });
   const result = await f.run({
-    async onVault(vault) { order.push(vault); },
-    async onSession(session) { order.push(session); },
+    onVault: vault => Effect.sync(() => { order.push(vault); }),
+    onSession: session => Effect.sync(() => { order.push(session); }),
   });
   assert.equal(result.outcome, "completed");
   assert.deepEqual(order.slice(0, 6), ["/v1/vaults", "vlt_test", "/v1/vaults/vlt_test/credentials",
@@ -166,7 +168,7 @@ test("vault recovery handle is durable before credentials, session handle before
 
 test("no credentials sent if recording a new vault fails", async () => {
   const f = fixture(() => null);
-  const result = await f.run({ async onVault() { throw new Error("storage"); } });
+  const result = await f.run({ onVault: () => Effect.fail(new StorageError()) });
   assert.equal(result.outcome, "failed");
   assert.deepEqual(f.calls.map(c => c.method), ["POST", "DELETE"]);
 });
@@ -193,7 +195,7 @@ test("idempotent cleanup handles absent vault, archive without content and rejec
   const mock = t.mock.method(globalThis, "fetch", async (url: string) =>
     new Response(null, { status: url.endsWith("archive") ? 204 : 404 }));
   const adapter = new AnthropicManagedHarnessAdapter({ apiKey, agentId: "agent", environmentId: "env" });
-  await adapter.closeSession("sesn_test", "vlt_test", true);
+  await Effect.runPromise(adapter.closeSession("sesn_test", "vlt_test", true));
   assert.equal(mock.mock.callCount(), 3);
 });
 
@@ -210,7 +212,26 @@ test("unknown idle reason and cleanup errors surface a failed result without lea
 test("credential failure with a durable handle leaves cleanup to the control plane", async () => {
   const f = fixture(c => c.path.endsWith("credentials") ? new Response(null, { status: 400 }) : undefined);
   let handle = "";
-  assert.equal((await f.run({ async onVault(vault) { handle = vault; } })).outcome, "failed");
+  assert.equal((await f.run({ onVault: vault => Effect.sync(() => { handle = vault; }) })).outcome, "failed");
   assert.equal(handle, "vlt_test");
   assert.equal(f.calls.length, 2);
+});
+
+test("cancellation during durable registration transfers cleanup ownership exactly once", async () => {
+  for (const stage of ["onVault", "onSession"] as const) {
+    const f = fixture(() => null);
+    let saved = false;
+    const result = await f.run({
+      [stage]: () => Effect.gen(function*() {
+        f.controller.abort();
+        yield* Effect.yieldNow;
+        saved = true;
+      }),
+    });
+    assert(saved);
+    assert.equal(result.outcome, "cancelled");
+    assert.deepEqual(f.calls.map(c => c.path), stage === "onVault" ? ["/v1/vaults"] : [
+      "/v1/vaults", "/v1/vaults/vlt_test/credentials", "/v1/sessions",
+    ]);
+  }
 });

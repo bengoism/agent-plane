@@ -1,3 +1,4 @@
+import { Effect, Exit, Scope } from "effect";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
@@ -13,13 +14,15 @@ async function setup(t: TestContext, handle: RequestListener) {
   const address = server.address();
   assert(address && typeof address !== "string");
   const events: EventBody[] = [];
-  const proxy = await startMcpProxy({
+  const scope = Effect.runSync(Scope.make());
+  const close = () => Effect.runPromise(Scope.close(scope, Exit.void));
+  t.after(close);
+  const proxy = await Effect.runPromise(startMcpProxy({
     name: "test", url: "http://127.0.0.1:" + address.port + "/fixed",
     bearerToken: "private", headers: { "X-Tenant": "sensitive" },
-  }, e => events.push(e));
-  t.after(() => proxy.close());
+  }, e => events.push(e)).pipe(Scope.provide(scope)));
   assert.match(proxy.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp\//);
-  return { ...proxy, events };
+  return { ...proxy, close, events };
 }
 
 test("proxy fixes target and auth, filters headers, preserves MCP session, never logs body", async t => {
@@ -73,9 +76,9 @@ test("no open forwarding, cross-origin requests, redirects or auth overrides", a
   assert.equal(response.headers.get("location"), null);
   assert.equal(calls, 1);
   for (const header of ["AUTHORIZATION", "Host", "Transfer-Encoding", "Content-Length"]) {
-    await assert.rejects(startMcpProxy({
+    await assert.rejects(Effect.runPromise(Effect.scoped(startMcpProxy({
       name: "test", url: proxy.url, bearerToken: "fake", headers: { [header]: "invalid" },
-    }, () => assert.fail()));
+    }, () => assert.fail()))));
   }
 });
 

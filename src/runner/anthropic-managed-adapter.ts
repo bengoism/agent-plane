@@ -1,26 +1,32 @@
-import { setTimeout as delay } from "node:timers/promises";
-import { z } from "zod";
-import { RunContract, type EventBody, type Outcome, type Usage } from "../contracts/index.ts";
-import type { Emit, HarnessAdapter, RunContext } from "./harness.ts";
+import { Effect, Layer, Schema as S } from "effect";
+import { HarnessError, ValidationError } from "../errors.ts";
+import { decode, RunContract, type EventBody, type Outcome, type Usage } from "../contracts/index.ts";
+import { Harness, withDeadline, type Emit, type HarnessAdapter, type RunContext } from "./harness.ts";
 import { addUsage, emptyUsage } from "./meter.ts";
 import { mask, redact } from "./redact.ts";
 
-const id = z.string().regex(/^[\w-]+$/);
-const resource = z.object({ id });
-const count = z.int().nonnegative().default(0);
-const counters = z.object({
+const id = S.String.check(S.isPattern(/^[\w-]+$/));
+const resource = S.Struct({ id });
+const count = S.Int.check(S.isGreaterThanOrEqualTo(0)).pipe(S.withDecodingDefaultKey(Effect.succeed(0)));
+const counters = S.Struct({
   input_tokens: count, output_tokens: count, cache_read_input_tokens: count,
-  cache_creation: z.object({ ephemeral_5m_input_tokens: count, ephemeral_1h_input_tokens: count }).optional(),
+  cache_creation: S.optionalKey(S.Struct({ ephemeral_5m_input_tokens: count, ephemeral_1h_input_tokens: count })),
 });
-const event = z.object({
-  id, type: z.string(), processed_at: z.iso.datetime({ offset: true }).nullish(),
-  input: z.unknown().optional(), content: z.unknown().optional(), usage: z.unknown().optional(),
-  name: z.string().optional(), mcp_server_name: z.string().optional(),
-  mcp_tool_use_id: id.optional(), tool_use_id: id.optional(), is_error: z.boolean().nullish(),
-  session_thread_id: id.nullish(), agent_name: z.string().optional(),
-  stop_reason: z.object({ type: z.string() }).nullish(),
+const timestamp = S.String.check(
+  S.isPattern(/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)$/),
+  S.makeFilter(t => Number.isFinite(Date.parse(t))),
+);
+const event = S.Struct({
+  id, type: S.String, processed_at: S.optionalKey(S.NullOr(timestamp)),
+  input: S.optionalKey(S.Unknown), content: S.optionalKey(S.Unknown), usage: S.optionalKey(S.Unknown),
+  name: S.optionalKey(S.String), mcp_server_name: S.optionalKey(S.String),
+  mcp_tool_use_id: S.optionalKey(id), tool_use_id: S.optionalKey(id), is_error: S.optionalKey(S.NullOr(S.Boolean)),
+  session_thread_id: S.optionalKey(S.NullOr(id)), agent_name: S.optionalKey(S.String),
+  stop_reason: S.optionalKey(S.NullOr(S.Struct({ type: S.String }))),
 });
-const page = z.object({ data: z.array(z.unknown()), next_page: z.string().nullish() });
+const page = S.Struct({ data: S.Array(S.Unknown), next_page: S.optionalKey(S.NullOr(S.String)) });
+const contentBlocks = S.Array(S.Struct({ type: S.String, text: S.optionalKey(S.String) }));
+const snapshotSchema = S.Struct({ usage: counters });
 
 interface Options {
   apiKey: string;
@@ -35,44 +41,56 @@ export class AnthropicManagedHarnessAdapter implements HarnessAdapter {
   private options: Options;
   constructor(options: Options) { this.options = options; }
 
-  private async request(path: string, signal: AbortSignal, body?: unknown, method = body ? "POST" : "GET", cleanup = false) {
-    const response = await (this.options.fetch ?? fetch)("https://api.anthropic.com/v1/" + path, {
-      method, signal, redirect: "error", body: JSON.stringify(body),
-      headers: {
-        "x-api-key": this.options.apiKey, "anthropic-version": "2023-06-01",
-        "anthropic-beta": "managed-agents-2026-04-01", "content-type": "application/json",
+  static layer(options: Options) {
+    return Layer.succeed(Harness, new AnthropicManagedHarnessAdapter(options));
+  }
+
+  private request = (path: string, body?: unknown, method = body ? "POST" : "GET", cleanup = false) =>
+    Effect.tryPromise({
+      try: async signal => {
+        const response = await (this.options.fetch ?? fetch)("https://api.anthropic.com/v1/" + path, {
+          method, signal, redirect: "error", body: JSON.stringify(body),
+          headers: {
+            "x-api-key": this.options.apiKey, "anthropic-version": "2023-06-01",
+            "anthropic-beta": "managed-agents-2026-04-01", "content-type": "application/json",
+          },
+        });
+        if (!response.ok) {
+          await response.body?.cancel();
+          if (cleanup && response.status === 404) return;
+          throw new Error("Managed API request failed");
+        }
+        return response.status === 204 ? undefined : await response.json() as unknown;
       },
+      catch: () => new HarnessError(),
     });
-    if (!response.ok) {
-      await response.body?.cancel();
-      if (cleanup && response.status === 404) return;
-      throw new Error("Managed API request failed");
-    }
-    return response.status === 204 ? undefined : await response.json() as unknown;
-  }
 
-  async closeSession(session: string, vault?: string, interrupt = false) {
+  closeSession = Effect.fnUntraced({ self: this }, function*(session: string, vault?: string, interrupt = false) {
+    if ((session && !S.is(id)(session)) || (vault && !S.is(id)(vault))) return yield* new HarnessError();
     if (session && interrupt) {
-      await this.request("sessions/" + id.parse(session) + "/events", AbortSignal.timeout(3000),
-        { events: [{ type: "user.interrupt" }] }).catch(() => {});
+      yield* this.request("sessions/" + session + "/events", { events: [{ type: "user.interrupt" }] })
+        .pipe(Effect.timeout(3000), Effect.ignore);
     }
-    const signal = AbortSignal.timeout(5000);
     const cleanup = [];
-    if (session) cleanup.push(this.request("sessions/" + id.parse(session) + "/archive", signal, {}, "POST", true));
-    if (vault) cleanup.push(this.request("vaults/" + id.parse(vault), signal, undefined, "DELETE", true));
-    await Promise.all(cleanup);
-  }
+    if (session) cleanup.push(this.request("sessions/" + session + "/archive", {}, "POST", true));
+    if (vault) cleanup.push(this.request("vaults/" + vault, undefined, "DELETE", true));
+    // Wait for both attempts even if one of them fails.
+    const results = yield* Effect.forEach(cleanup, task => Effect.isSuccess(task.pipe(Effect.timeout(5000))),
+      { concurrency: "unbounded" });
+    if (results.includes(false)) return yield* new HarnessError();
+  });
 
-  async run(ctx: RunContext, emit: Emit) {
-    const { runId, harness, model, mcpServers, budget, prompt } = RunContract.parse(ctx.config);
+  run = Effect.fnUntraced({ self: this }, function*(ctx: RunContext, emit: Emit) {
+    const { runId, harness, model, mcpServers, budget, prompt } = yield* decode(RunContract, ctx.config);
     const cents = Math.round(budget.maxUsd * 100);
     if (harness !== this.kind || model !== "claude-opus-5-5" || cents / 100 !== budget.maxUsd ||
-        mcpServers.some(s => s.headers && Object.keys(s.headers).length)) throw new Error("Invalid managed run");
+        mcpServers.some(s => s.headers && Object.keys(s.headers).length)) {
+      return yield* new ValidationError({ message: "Invalid request" });
+    }
     const { apiKey, agentId, environmentId, pollMs = 1000 } = this.options;
     const secrets = [apiKey, ...mcpServers.map(s => s.bearerToken), ...ctx.secrets ?? []];
     const start = performance.now();
-    const timeout = AbortSignal.timeout(budget.timeoutMs);
-    const signal = AbortSignal.any([ctx.signal, timeout]);
+    const request = this.request;
     let usage = ctx.session?.usage ?? emptyUsage();
     let session = ctx.session?.id ?? "";
     let vault = ctx.session?.vault;
@@ -85,7 +103,7 @@ export class AnthropicManagedHarnessAdapter implements HarnessAdapter {
     const trace = (value: unknown) => ctx.trace?.(redact(value, secrets));
 
     function update(raw: unknown) {
-      const u = counters.parse(raw);
+      const u = S.decodeUnknownSync(counters)(raw);
       const hour = u.cache_creation?.ephemeral_1h_input_tokens ?? 0;
       const writes = hour + (u.cache_creation?.ephemeral_5m_input_tokens ?? 0);
       const next: Usage = addUsage(model, emptyUsage(), {
@@ -108,11 +126,11 @@ export class AnthropicManagedHarnessAdapter implements HarnessAdapter {
 
     const preview = (value: unknown) => JSON.stringify(redact(value, secrets))?.slice(0, 4096);
     const calls = new Map<string, { tool: string; time: number }>();
-    function observe(e: z.infer<typeof event>) {
+    function observe(e: typeof event.Type) {
       const time = e.processed_at ? Date.parse(e.processed_at) : Date.now();
       switch (e.type) {
         case "agent.message": {
-          const content = z.array(z.object({ type: z.string(), text: z.string().optional() })).parse(e.content);
+          const content = S.decodeUnknownSync(contentBlocks)(e.content);
           const text = content.filter(b => b.type === "text").map(b => b.text).join("\n");
           if (text) send({ type: "text", text: mask(text, secrets) });
           break;
@@ -128,7 +146,7 @@ export class AnthropicManagedHarnessAdapter implements HarnessAdapter {
         }
         case "agent.tool_result":
         case "agent.mcp_tool_result": {
-          const callId = id.parse(e.mcp_tool_use_id ?? e.tool_use_id);
+          const callId = S.decodeUnknownSync(id)(e.mcp_tool_use_id ?? e.tool_use_id);
           const call = calls.get(callId);
           send({ type: "tool.completed", callId, tool: call?.tool ?? e.type, ok: !e.is_error, payload: preview(e.content),
             durationMs: call && Math.max(0, time - call.time) });
@@ -138,41 +156,48 @@ export class AnthropicManagedHarnessAdapter implements HarnessAdapter {
         case "session.thread_status_idle":
         case "session.thread_status_terminated":
           send({ type: e.type === "session.thread_created" ? "subagent.started" : "subagent.completed",
-            tool: mask(e.agent_name ?? "thread", secrets), callId: id.parse(e.session_thread_id) });
+            tool: mask(e.agent_name ?? "thread", secrets), callId: S.decodeUnknownSync(id)(e.session_thread_id) });
           break;
         case "session.status_running": send({ type: "status", state: "running" }); break;
         case "session.status_rescheduled": send({ type: "status", state: "retrying" }); break;
       }
     }
 
-    try {
+    const work = Effect.gen(function*() {
       send({ type: "run.started", harness, model });
-      signal.throwIfAborted();
       if (!session) {
         if (mcpServers.length) {
-          vault = resource.parse(await this.request("vaults", signal, { display_name: runId })).id;
-          await ctx.onVault?.(vault);
-          vaultRegistered = !!ctx.onVault;
+          vault = S.decodeUnknownSync(resource)(yield* request("vaults", { display_name: runId })).id;
+          if (ctx.onVault) {
+            yield* ctx.onVault(vault).pipe(
+              Effect.andThen(Effect.sync(() => { vaultRegistered = true; })),
+              Effect.uninterruptible,
+            );
+          }
           for (const s of mcpServers) {
-            await this.request("vaults/" + vault + "/credentials", signal, {
+            yield* request("vaults/" + vault + "/credentials", {
               display_name: s.name, auth: { type: "static_bearer", mcp_server_url: s.url, token: s.bearerToken },
             });
           }
         }
-        session = resource.parse(await this.request("sessions", signal, {
+        session = S.decodeUnknownSync(resource)(yield* request("sessions", {
           agent: { type: "agent_with_overrides", id: agentId, model: { id: model },
             mcp_servers: mcpServers.map(({ name, url }) => ({ type: "url", name, url })) },
           environment_id: environmentId, vault_ids: vault ? [vault] : [],
           budget: { type: "limit", max_list_cost: { currency: "USD", amount: String(cents) } },
         })).id;
-        await ctx.onSession?.(session, vault);
-        registered = !!ctx.onSession;
+        if (ctx.onSession) {
+          yield* ctx.onSession(session, vault).pipe(
+            Effect.andThen(Effect.sync(() => { registered = true; })),
+            Effect.uninterruptible,
+          );
+        }
       }
-      const path = "sessions/" + id.parse(session);
-      const sent = await this.request(path + "/events", signal, {
+      const path = "sessions/" + S.decodeUnknownSync(id)(session);
+      const sent = yield* request(path + "/events", {
         events: [{ type: "user.message", content: [{ type: "text", text: prompt }] }],
       });
-      const message = event.parse(page.parse(sent).data[0]);
+      const message = S.decodeUnknownSync(event)(S.decodeUnknownSync(page)(sent).data[0]);
       // Inclusive watermark plus ID dedup handles overlapping pages and timestamp ties.
       let since = message.processed_at;
       let started = false;
@@ -182,12 +207,13 @@ export class AnthropicManagedHarnessAdapter implements HarnessAdapter {
         const query = new URLSearchParams({ order: "asc" });
         if (since) query.set("created_at[gte]", since);
         do {
-          const result = page.parse(await this.request(path + "/events?" + query, signal));
+          const result = S.decodeUnknownSync(page)(yield* request(path + "/events?" + query));
           for (const raw of result.data) {
-            const e = event.parse(raw);
+            const e = S.decodeUnknownSync(event)(raw);
             if (e.id === message.id) started = true;
-            if (!started || seen.has(e.id)) continue;
+            if (seen.has(e.id)) continue;
             seen.add(e.id);
+            if (!started) continue; // An overlapping poll can include earlier turns again.
             since = e.processed_at ?? since;
             trace(raw);
             observe(e);
@@ -199,29 +225,30 @@ export class AnthropicManagedHarnessAdapter implements HarnessAdapter {
           if (stop || !result.next_page) break;
           query.set("page", result.next_page);
         } while (true);
-        if (!stop) await delay(pollMs, undefined, { signal });
+        if (!stop) yield* Effect.sleep(pollMs);
       }
       if (stop === "budget_reached") {
         outcome = "budget.exceeded";
-        if (!signal.aborted) {
-          const snapshot = z.object({ usage: counters }).parse(await this.request(path, signal));
-          update(snapshot.usage);
-        }
+        const snapshot = S.decodeUnknownSync(snapshotSchema)(yield* request(path));
+        update(snapshot.usage);
       } else {
-        const snapshot = z.object({ usage: counters }).parse(await this.request(path, signal));
+        const snapshot = S.decodeUnknownSync(snapshotSchema)(yield* request(path));
         trace({ type: "usage.snapshot", usage: snapshot.usage });
         if (update(snapshot.usage)) outcome = "budget.exceeded";
         else if (stop === "end_turn") outcome = "completed";
       }
-    } catch {
-      if (outcome !== "budget.exceeded") outcome = ctx.signal.aborted ? "cancelled" : timeout.aborted ? "timeout" : "failed";
-    } finally {
-      if (!registered && !(vaultRegistered && !session)) {
-        await this.closeSession(session, vault, outcome !== "completed").catch(() => {
-          console.warn("Managed cleanup failed");
-        });
-      }
-    }
+      return outcome;
+    }).pipe(Effect.catchDefect(() => Effect.fail(new HarnessError())));
+    const result: Outcome = yield* withDeadline(work, ctx).pipe(
+      Effect.catch(error => Effect.succeed<Outcome>(outcome === "budget.exceeded" ? outcome :
+        error._tag === "RunCancelledError" ? "cancelled" : error._tag === "RunTimeoutError" ? "timeout" : "failed")),
+      Effect.ensuring(Effect.suspend(() => {
+        if (registered || (vaultRegistered && !session)) return Effect.void;
+        return this.closeSession(session, vault, outcome !== "completed").pipe(
+          Effect.catch(() => Effect.logWarning("Managed cleanup failed")));
+      })),
+    );
+    outcome = result;
     if (outcome === "budget.exceeded") {
       send({ type: "budget.exceeded", costUsdNanos: usage.costUsdNanos, thresholdUsd: budget.maxUsd });
     }
@@ -229,5 +256,5 @@ export class AnthropicManagedHarnessAdapter implements HarnessAdapter {
     const summary = { runId, outcome, durationMs: Math.round(performance.now() - start), usage };
     send({ type: "run.completed", ...summary });
     return summary;
-  }
+  });
 }

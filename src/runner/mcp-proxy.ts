@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import * as http from "node:http";
 import * as https from "node:https";
-import { once } from "node:events";
-import { serverSpec, type EventBody, type McpServerSpec } from "../contracts/index.ts";
+import { Effect } from "effect";
+import { McpProxyError } from "../errors.ts";
+import { listen } from "./loopback.ts";
+import { decode, serverSpec, type EventBody, type McpServerSpec } from "../contracts/index.ts";
 
 const requestHeaders = ["accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id"];
 const responseHeaders = ["content-type", "mcp-session-id", "mcp-protocol-version", "cache-control", "retry-after"];
@@ -41,10 +43,9 @@ function observeTool(req: http.IncomingMessage) {
   return () => name;
 }
 
-export async function startMcpProxy(spec: McpServerSpec, emit: (event: EventBody) => void) {
-  const parsed = serverSpec.safeParse(spec);
-  if (!parsed.success) throw new Error("Invalid MCP configuration");
-  const { name, url, bearerToken, headers } = parsed.data;
+export const startMcpProxy = Effect.fnUntraced(function*(spec: McpServerSpec, emit: (event: EventBody) => void) {
+  const { name, url, bearerToken, headers } = yield* decode(serverSpec, spec).pipe(
+    Effect.mapError(() => new McpProxyError()));
   const target = new URL(url);
   const transport = target.protocol === "https:" ? https : http;
   const extra: Record<string, string> = Object.create(null);
@@ -52,7 +53,7 @@ export async function startMcpProxy(spec: McpServerSpec, emit: (event: EventBody
     const field = key.toLowerCase();
     if (["authorization", "host", "connection", "transfer-encoding", "content-length",
       "upgrade", "expect", "trailer", "te", "proxy-authorization", ...requestHeaders].includes(field)) {
-      throw new Error("Reserved MCP header");
+      return yield* new McpProxyError();
     }
     extra[field] = value;
   }
@@ -107,19 +108,8 @@ export async function startMcpProxy(spec: McpServerSpec, emit: (event: EventBody
     req.on("error", () => upstream.destroy());
     req.pipe(upstream);
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("No TCP address");
-  host = "127.0.0.1:" + address.port;
-  return {
-    url: "http://" + host + path,
-    close() {
-      return new Promise<void>(resolve => {
-        server.close(() => resolve());
-        server.closeAllConnections();
-        for (const upstream of active) upstream.destroy();
-      });
-    },
-  };
-}
+  host = yield* listen(server, new McpProxyError(), () => {
+    for (const upstream of active) upstream.destroy();
+  });
+  return { url: "http://" + host + path };
+});

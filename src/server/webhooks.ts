@@ -3,7 +3,8 @@ import { lookup } from "node:dns/promises";
 import * as http from "node:http";
 import * as https from "node:https";
 import { BlockList, isIP } from "node:net";
-import { setTimeout as delay } from "node:timers/promises";
+import { Context, Effect, Layer, Schedule } from "effect";
+import { WebhookDeliveryError, WebhookSsrfError } from "../errors.ts";
 
 const blocked = new BlockList();
 for (const range of [
@@ -22,17 +23,19 @@ export function publicAddress(ip: string) {
   return isIP(ip) === 4 && !blocked.check(ip);
 }
 
-export async function destination(raw: string, allowLocal = false,
-  resolve = async (host: string) => (await lookup(host, { all: true })).map(r => r.address)) {
-  const url = new URL(raw);
-  if (url.username || url.password || url.hash || !(url.protocol === "https:" ||
-      (allowLocal && url.protocol === "http:"))) throw new Error("Invalid webhook");
+export const destination = Effect.fnUntraced(function*(raw: string, allowLocal = false,
+  resolve: (host: string) => Promise<string[]> = async (host: string) => (await lookup(host, { all: true })).map(r => r.address)) {
+  const url = URL.parse(raw);
+  if (!url || url.username || url.password || url.hash || !(url.protocol === "https:" ||
+      (allowLocal && url.protocol === "http:"))) return yield* new WebhookSsrfError();
   const host = url.hostname.replace(/^\[|\]$/g, "");
-  const addresses = isIP(host) ? [host] : await resolve(host);
+  const addresses = isIP(host) ? [host] : yield* Effect.tryPromise({
+    try: () => resolve(host), catch: () => new WebhookSsrfError(),
+  });
   if (!addresses.length || !addresses.every(ip => publicAddress(ip) ||
-      (allowLocal && (ip === "127.0.0.1" || ip === "::1")))) throw new Error("Invalid address");
+      (allowLocal && (ip === "127.0.0.1" || ip === "::1")))) return yield* new WebhookSsrfError();
   return { url, host, address: addresses[0]! };
-}
+});
 
 export type Notification = {
   type: "run.completed" | "run.failed" | "budget.warning" | "budget.exceeded";
@@ -41,35 +44,48 @@ export type Notification = {
   costUsdNanos: number;
 };
 
-export async function deliver(target: Awaited<ReturnType<typeof destination>>, secret: string,
+export const retryPolicy = Schedule.max([Schedule.exponential(100), Schedule.recurs(2)]);
+
+type Target = Effect.Success<ReturnType<typeof destination>>;
+export const deliver = Effect.fnUntraced(function*(target: Target, secret: string,
   event: Notification, timeoutMs = 3000) {
   const id = randomUUID();
   const body = JSON.stringify(event);
   const key = secret.startsWith("whsec_") ? Buffer.from(secret.slice(6), "base64") : Buffer.from(secret);
-  if (!key.length) throw new Error("Invalid webhook secret");
+  if (!key.length) return yield* new WebhookDeliveryError();
   const { url, host, address } = target;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const attempt = Effect.callback<void, WebhookDeliveryError>((resume, signal) => {
     const ts = Math.floor(Date.now() / 1000);
     const signature = createHmac("sha256", key).update(`${id}.${ts}.${body}`).digest("base64");
-    const ok = await new Promise<boolean>(resolve => {
+    const failed = Effect.fail(new WebhookDeliveryError());
+    try {
       // Connect to the checked IP, keeping the original HTTP/TLS identity. Never follow redirects.
       const req = (url.protocol === "https:" ? https : http).request({
         hostname: address, port: url.port || undefined, path: url.pathname + url.search,
         servername: isIP(host) ? "" : host, method: "POST", agent: false,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
         headers: {
           host: url.host, "content-type": "application/json", "webhook-id": id,
           "webhook-timestamp": ts, "webhook-signature": "v1," + signature,
         },
       }, res => {
-        resolve(Math.floor((res.statusCode ?? 0) / 100) === 2);
+        resume(Math.floor((res.statusCode ?? 0) / 100) === 2 ? Effect.void : failed);
         res.destroy();
       });
-      req.on("error", () => resolve(false));
+      req.on("error", () => resume(failed));
       req.end(body);
-    });
-    if (ok) return true;
-    if (attempt < 2) await delay(100 * (attempt + 1));
-  }
-  return false;
+      return Effect.sync(() => { req.destroy(); });
+    } catch {
+      resume(failed);
+    }
+  });
+  yield* attempt.pipe(Effect.timeout(timeoutMs), Effect.mapError(() => new WebhookDeliveryError()),
+    Effect.retry(retryPolicy));
+});
+
+export class WebhookDispatcher extends Context.Service<WebhookDispatcher, {
+  destination: typeof destination;
+  deliver: typeof deliver;
+}>()("agent-plane/WebhookDispatcher") {
+  static readonly layer = Layer.succeed(WebhookDispatcher, { destination, deliver });
 }

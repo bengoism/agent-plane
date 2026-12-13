@@ -1,3 +1,5 @@
+import { Context, type Effect } from "effect";
+import type { StorageError } from "../errors.ts";
 import type { ContainerProfile, NormalizedRunEvent, Usage } from "../contracts/index.ts";
 
 export const statuses = ["running", "completed", "failed", "cancelled", "budget_exceeded"] as const;
@@ -35,19 +37,23 @@ export interface CleanupHandle {
   vault?: string;
 }
 
+type Stored<A> = Effect.Effect<A, StorageError>;
+export const ControlPlaneStore = Context.Service<ControlPlaneStore>("agent-plane/ControlPlaneStore");
+export const TraceBlobStore = Context.Service<TraceBlobStore>("agent-plane/TraceBlobStore");
+
 export interface ControlPlaneStore {
-  saveHandle(handle: CleanupHandle): Promise<void>;
-  handles(): Promise<CleanupHandle[]>;
-  removeHandle(id: string): Promise<void>;
-  create(run: Run): Promise<void>;
-  get(id: string, project?: string): Promise<Run | undefined>;
-  list(filters: Filters): Promise<Run[]>;
+  saveHandle(handle: CleanupHandle): Stored<void>;
+  handles(): Stored<CleanupHandle[]>;
+  removeHandle(id: string): Stored<void>;
+  create(run: Run): Stored<void>;
+  get(id: string, project?: string): Stored<Run | undefined>;
+  list(filters: Filters): Stored<Run[]>;
   // Atomically append and update the materialized view. Single writer per run.
-  append(run: Run, event: NormalizedRunEvent): Promise<void>;
-  events(id: string, after: number): Promise<NormalizedRunEvent[]>;
+  append(run: Run, event: NormalizedRunEvent): Stored<void>;
+  events(id: string, after: number): Stored<NormalizedRunEvent[]>;
 }
 
 export interface TraceBlobStore {
-  put(key: string, gzip: Uint8Array): Promise<void>;
-  get(key: string): Promise<Uint8Array | undefined>;
+  put(key: string, gzip: Uint8Array): Stored<void>;
+  get(key: string): Stored<Uint8Array | undefined>;
 }

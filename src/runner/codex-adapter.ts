@@ -1,13 +1,19 @@
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { RunContract, type EventBody, type Outcome, type Tokens, type Usage } from "../contracts/index.ts";
+import { Deferred, Effect, Exit, Layer, Scope } from "effect";
+import { BudgetExceededError, HarnessError, ValidationError } from "../errors.ts";
+import { decode, RunContract, type EventBody, type Outcome, type Tokens, type Usage } from "../contracts/index.ts";
 import { codexParser } from "./codex-jsonl.ts";
-import type { Emit, HarnessAdapter, RunContext } from "./harness.ts";
+import { Harness, withDeadline, type Emit, type HarnessAdapter, type RunContext } from "./harness.ts";
 import { startMcpProxy } from "./mcp-proxy.ts";
 import { addUsage, emptyUsage, startMeter } from "./meter.ts";
 import { execute } from "./process.ts";
 import { mask, redact } from "./redact.ts";
+
+const io = <A>(task: () => Promise<A>) => Effect.uninterruptible(
+  Effect.tryPromise({ try: task, catch: () => new HarnessError() }),
+);
 
 export class CodexHarnessAdapter implements HarnessAdapter {
   readonly kind = "codex";
@@ -17,28 +23,28 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     this.executable = executable;
   }
 
-  async run(ctx: RunContext, emit: Emit) {
-    const parsed = RunContract.safeParse(ctx.config);
-    if (!parsed.success || parsed.data.harness !== this.kind || parsed.data.model !== "gpt-6.3-astra") {
-      throw new Error("Invalid Codex run");
+  static layer(executable?: string) {
+    return Layer.succeed(Harness, new CodexHarnessAdapter(executable));
+  }
+
+  run = Effect.fnUntraced({ self: this }, function*(ctx: RunContext, emit: Emit) {
+    const { runId, model, prompt, mcpServers, budget, harness } = yield* decode(RunContract, ctx.config);
+    if (harness !== this.kind || model !== "gpt-6.3-astra") {
+      return yield* new ValidationError({ message: "Invalid request" });
     }
-    const { runId, model, prompt, mcpServers, budget } = parsed.data;
     const secrets = mcpServers.flatMap(s => [s.bearerToken, ...Object.values(s.headers ?? {})]);
     secrets.push(...ctx.secrets ?? []);
     const start = performance.now();
-    const controller = new AbortController();
-    const { signal } = controller;
+    const stopped = yield* Deferred.make<never, HarnessError | BudgetExceededError>();
     let seq = 0;
-    let outcome: Outcome = "completed";
+    const executable = this.executable;
     let warned = false;
     let usage = emptyUsage();
     let turn: Tokens | undefined;
     let finished = false;
 
-    function stop(reason: Outcome) {
-      if (signal.aborted) return;
-      outcome = reason;
-      controller.abort();
+    function stop(reason: "failed" | "budget.exceeded") {
+      Deferred.doneUnsafe(stopped, Effect.fail(reason === "failed" ? new HarnessError() : new BudgetExceededError()));
     }
     function send(body: EventBody) {
       if (finished) return;
@@ -71,26 +77,16 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       if (total.inputTokens <= 272_000) update(addUsage(model, emptyUsage(), total));
     }, ctx.trace ? value => JSON.stringify(redact(value, secrets)).slice(0, 4096) : undefined);
 
-    const cancel = () => stop("cancelled");
-    const timeout = setTimeout(() => stop("timeout"), budget.timeoutMs);
-    ctx.signal.addEventListener("abort", cancel, { once: true });
-    const proxies: { close(): Promise<void> }[] = [];
-    const closing: Promise<void>[] = [];
-    function closeProxies() {
-      for (const endpoint of proxies.splice(0)) closing.push(endpoint.close());
-    }
-    signal.addEventListener("abort", closeProxies, { once: true });
-    let meter: Awaited<ReturnType<typeof startMeter>> | undefined;
-    let home: string | undefined;
-    try {
-      send({ type: "run.started", harness: this.kind, model });
-      if (ctx.signal.aborted) cancel();
-      signal.throwIfAborted();
-      home = await mkdtemp(join(tmpdir(), "agent-plane-"));
+    send({ type: "run.started", harness, model });
+    const work = Effect.gen(function*() {
+      const home = yield* Effect.acquireRelease(
+        io(() => mkdtemp(join(tmpdir(), "agent-plane-"))),
+        path => Effect.promise(() => rm(path, { recursive: true, force: true, maxRetries: 3 })),
+      );
       // Reuse only the CLI login. No user config, project files or inherited MCP env.
       const login = resolve(process.env.CODEX_HOME ?? join(homedir(), ".codex"), "auth.json");
-      await symlink(login, join(home, "auth.json"));
-      meter = await startMeter(delta => {
+      yield* io(() => symlink(login, join(home, "auth.json")));
+      const meter = yield* startMeter(delta => {
         if (!turn || turn.inputTokens > 272_000) update(addUsage(model, usage, delta));
       }, () => stop("failed"));
       secrets.push(meter.url);
@@ -110,38 +106,42 @@ export class CodexHarnessAdapter implements HarnessAdapter {
           "features.rollout_budget={enabled=true,limit_tokens=" + limit +
           ",prefill_token_weight=1.0,sampling_token_weight=4.0,reminder_at_remaining_tokens=[1]}");
       }
+      const proxies = yield* Scope.fork(yield* Effect.scope);
       for (const server of mcpServers) {
-        signal.throwIfAborted();
-        const proxy = await startMcpProxy(server, send);
-        proxies.push(proxy);
+        const proxy = yield* startMcpProxy(server, send).pipe(Scope.provide(proxies));
         secrets.push(proxy.url);
         settings.push('mcp_servers.' + server.name + '={url="' + proxy.url + '",required=true}');
       }
-      await writeFile(join(home, "config.toml"), settings.join("\n"), { flag: "wx", mode: 0o600 });
-      await execute(this.executable, [...args, "-"], home, prompt, signal, line => {
+      yield* io(() => writeFile(join(home, "config.toml"), settings.join("\n"), { flag: "wx", mode: 0o600 }));
+      yield* execute(executable, [...args, "-"], home, prompt, Scope.close(proxies, Exit.void), line => {
         if (ctx.trace) ctx.trace(redact(JSON.parse(line), secrets));
         parse(line);
       });
       if (!turn || turn.inputTokens !== usage.inputTokens || turn.outputTokens !== usage.outputTokens ||
           turn.cachedInputTokens !== usage.cachedInputTokens || turn.cacheWriteInputTokens !== usage.cacheWriteInputTokens) {
-        throw new Error("Unreconciled usage");
+        return yield* new HarnessError();
       }
-    } catch {
-      if (!signal.aborted) send({ type: "error", message: "Codex failed or usage could not be verified" });
-    } finally {
-      clearTimeout(timeout);
-      ctx.signal.removeEventListener("abort", cancel);
-      closeProxies();
-      // Accept final usage flushed during TERM, after revoking MCP access.
-      await Promise.all([...closing, meter?.close()]);
-      if (home) await rm(home, { recursive: true, force: true, maxRetries: 3 });
-    }
-    const summary = { runId, outcome: outcome as Outcome, durationMs: Math.round(performance.now() - start), usage };
+    });
+    // Settle the stop reason before waiting for TERM and the final OTLP flush.
+    const stopReason = withDeadline(Deferred.await(stopped), ctx);
+    const outcome: Outcome = yield* Effect.raceFirst(stopReason, Effect.scoped(work)).pipe(
+      Effect.as("completed" as const),
+      Effect.catchTags({
+        RunCancelledError: () => Effect.succeed("cancelled" as const),
+        RunTimeoutError: () => Effect.succeed("timeout" as const),
+        BudgetExceededError: () => Effect.succeed("budget.exceeded" as const),
+      }),
+      Effect.catch(() => {
+        if (!Deferred.isDoneUnsafe(stopped)) send({ type: "error", message: "Codex failed or usage could not be verified" });
+        return Effect.succeed("failed" as const);
+      }),
+    );
+    const summary = { runId, outcome, durationMs: Math.round(performance.now() - start), usage };
     if (summary.outcome === "budget.exceeded") {
       send({ type: "budget.exceeded", costUsdNanos: usage.costUsdNanos, thresholdUsd: budget.maxUsd });
     }
     send({ type: "run.completed", ...summary });
     finished = true;
     return summary;
-  }
+  });
 }
