@@ -66,7 +66,8 @@ function cleanup(store: ControlPlaneStore, adapter: HarnessLayer | undefined, ha
     yield* store.removeHandle(runId, project);
   });
   return (adapter ? Effect.provide(close, adapter) : Effect.fail(new HarnessError())).pipe(
-    Effect.catchCause(() => Effect.logWarning("Managed cleanup pending for run", runId)));
+    Effect.as(true),
+    Effect.catchCause(() => Effect.logWarning("Managed cleanup pending for run", runId).pipe(Effect.as(false))));
 }
 
 const resolveHarness = Effect.fnUntraced(function*(options: Options, project: ProjectRecord, kind: Run["harness"]) {
@@ -135,7 +136,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
   function release(job: Job, interrupt: boolean) {
     const { run, adapter, vault } = job;
     if (!run.externalSessionId && !vault) return Effect.void;
-    return cleanup(store, adapter, { runId: run.id, session: run.externalSessionId ?? "", vault }, interrupt, run.project);
+    return cleanup(store, adapter, { runId: run.id, session: run.externalSessionId ?? "", vault }, interrupt, run.project).pipe(Effect.asVoid);
   }
 
   // Serialize project writes with admission. Never combine an old hosted
@@ -151,11 +152,15 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
         for (const job of hosted) {
           jobs.delete(job.run.id);
           if (job.expiry) yield* Fiber.interrupt(job.expiry);
-          yield* release(job, false);
         }
-        // Includes unfinished cleanup from restart or a failed release.
-        for (const handle of yield* store.handles()) {
-          if (yield* store.get(handle.runId, project.slug)) {
+        // Retry durable cleanup under the original identity even when a
+        // previous PATCH or restart already removed the in-memory job.
+        for (const handle of yield* store.handles(project.slug)) {
+          const run = yield* store.get(handle.runId, project.slug);
+          if (!run) continue;
+          const adapter = hosted.find(job => job.run.id === run.id)?.adapter ??
+            Option.getOrUndefined(yield* resolveHarness(options, current, run.harness).pipe(Effect.option))?.adapter;
+          if (!(yield* cleanup(store, adapter, handle, run.status !== "completed", run.project))) {
             return yield* new ConflictError({ message: "Managed cleanup pending" });
           }
         }

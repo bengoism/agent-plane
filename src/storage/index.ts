@@ -70,7 +70,7 @@ export interface ControlPlaneStore {
   // Revision 0 inserts, subsequent writes compare and advance the revision.
   saveProject(record: ProjectRecord): Stored<boolean>;
   saveHandle(handle: CleanupHandle, project: string): Stored<void>;
-  handles(): Stored<CleanupHandle[]>;
+  handles(project?: string): Stored<CleanupHandle[]>;
   removeHandle(id: string, project?: string): Stored<void>;
   create(run: Run): Stored<void>;
   get(id: string, project?: string): Stored<Run | undefined>;

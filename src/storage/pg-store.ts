@@ -149,7 +149,8 @@ export const PgStoreLayer = (source: string | Transaction) => Layer.effectContex
       [runId, after, id])).map(row => row.payload_json as NormalizedRunEvent)),
     saveHandle: (h, project) => handle(h.runId, project, h),
     removeHandle: (runId, project) => handle(runId, project, null),
-    handles: () => admin(async q => (await q("SELECT cleanup_handle FROM agent_runs WHERE cleanup_handle IS NOT NULL"))
+    handles: project => scoped(project, async (q, id) => (await q(`SELECT cleanup_handle FROM agent_runs
+      WHERE cleanup_handle IS NOT NULL AND ($1::text IS NULL OR project_id=$1)`, [id]))
       .map(row => row.cleanup_handle as CleanupHandle)),
   };
   return Context.make(ControlPlaneStore, store);

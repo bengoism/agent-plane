@@ -1,5 +1,5 @@
 import { Effect, Layer } from "effect";
-import { StorageError } from "../src/errors.ts";
+import { HarnessError, StorageError } from "../src/errors.ts";
 import { ControlPlaneStore, TraceBlobStore } from "../src/storage/index.ts";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -463,7 +463,10 @@ test("managed identity changes wait for active jobs and release idle resources u
     return yield* execute(ctx, emit);
   }));
   const released: string[] = [];
-  f.managedAdapter.closeSession = (id, vault) => Effect.sync(() => { released.push(id + "/" + vault); });
+  f.managedAdapter.closeSession = (id, vault) => Effect.suspend(() => {
+    released.push(id + "/" + vault);
+    return released.length === 1 ? Effect.fail(new HarnessError()) : Effect.void;
+  });
   const path = await f.start(managed);
   await started.promise;
   const change = () => fetch(f.base + "/v1/projects/alpha", {
@@ -473,8 +476,15 @@ test("managed identity changes wait for active jobs and release idle resources u
   try { assert.equal((await change()).status, 409); }
   finally { finish.resolve(); }
   await f.events(path);
+  assert.equal((await change()).status, 409);
+  assert.equal((await Effect.runPromise(f.store.handles("alpha"))).length, 1);
+  assert.deepEqual(await Effect.runPromise(f.store.handles("beta")), []);
+  const id = path.split("/").at(-1)!;
+  assert.deepEqual(await Effect.runPromise(f.store.events(id, 0, "beta")), []);
+  assert(await Effect.runPromise(Effect.isFailure(f.store.saveHandle({ runId: id, session: "other" }, "beta"))));
+  assert(await Effect.runPromise(Effect.isFailure(f.store.removeHandle(id, "beta"))));
   assert.equal((await change()).status, 200);
-  assert.deepEqual(released, ["hosted/vault"]);
+  assert.deepEqual(released, ["hosted/vault", "hosted/vault"]);
   assert.deepEqual(await Effect.runPromise(f.store.handles()), []);
   assert.equal((await f.call(path + "/messages", f.alpha, { text: "again" })).status, 409);
 });

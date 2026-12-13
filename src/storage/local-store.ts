@@ -68,21 +68,26 @@ export class LocalStore implements ControlPlaneStore {
     });
   }
 
-  saveHandle(handle: CleanupHandle) {
+  saveHandle(handle: CleanupHandle, project: string) {
     return sql(() => {
-      this.db.prepare("INSERT INTO cleanup VALUES (?,?) ON CONFLICT(id) DO UPDATE SET handle=excluded.handle").run(handle.runId, JSON.stringify(handle));
+      const result = this.db.prepare(`INSERT INTO cleanup SELECT id,? FROM runs WHERE id=? AND project=?
+        ON CONFLICT(id) DO UPDATE SET handle=excluded.handle`).run(JSON.stringify(handle), handle.runId, project);
+      if (!result.changes) throw new StorageError();
     });
   }
 
-  handles() {
+  handles(project?: string) {
     return sql((): CleanupHandle[] => {
-      return this.db.prepare("SELECT handle FROM cleanup").all().map(row => JSON.parse(String(row.handle)));
+      return this.db.prepare("SELECT handle FROM cleanup JOIN runs USING(id) WHERE (? IS NULL OR project=?)")
+        .all(project ?? null, project ?? null).map(row => JSON.parse(String(row.handle)));
     });
   }
 
-  removeHandle(id: string) {
+  removeHandle(id: string, project?: string) {
     return sql(() => {
-      this.db.prepare("DELETE FROM cleanup WHERE id=?").run(id);
+      const result = this.db.prepare(`DELETE FROM cleanup WHERE id IN
+        (SELECT id FROM runs WHERE id=? AND (? IS NULL OR project=?))`).run(id, project ?? null, project ?? null);
+      if (!result.changes) throw new StorageError();
     });
   }
 
@@ -115,7 +120,9 @@ export class LocalStore implements ControlPlaneStore {
       this.db.exec("BEGIN");
       try {
         this.db.prepare("INSERT INTO events VALUES (?,?,?)").run(run.id, event.seq, JSON.stringify(event));
-        this.db.prepare("UPDATE runs SET snapshot=? WHERE id=?").run(JSON.stringify(run), run.id);
+        const result = this.db.prepare(`UPDATE runs SET snapshot=? WHERE id=? AND project=?
+          AND json_extract(snapshot,'$.lastSeq')=?`).run(JSON.stringify(run), run.id, run.project, run.lastSeq - 1);
+        if (!result.changes || event.runId !== run.id || event.seq !== run.lastSeq) throw new StorageError();
         this.db.exec("COMMIT");
       } catch (error) {
         this.db.exec("ROLLBACK");
@@ -124,10 +131,11 @@ export class LocalStore implements ControlPlaneStore {
     });
   }
 
-  events(id: string, after: number) {
+  events(id: string, after: number, project?: string) {
     return sql((): NormalizedRunEvent[] => {
-      return this.db.prepare("SELECT payload FROM events WHERE id=? AND seq>? ORDER BY seq LIMIT 200")
-        .all(id, after).map(row => JSON.parse(String(row.payload)));
+      return this.db.prepare(`SELECT payload FROM events JOIN runs USING(id)
+        WHERE id=? AND seq>? AND (? IS NULL OR project=?) ORDER BY seq LIMIT 200`)
+        .all(id, after, project ?? null, project ?? null).map(row => JSON.parse(String(row.payload)));
     });
   }
 }
