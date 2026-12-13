@@ -100,7 +100,7 @@ async function smoke(vision: boolean) {
       signal: controller.signal,
       config: {
         runId, model: "gpt-6.3-astra", harness: "codex",
-        containerProfile: vision ? "light-mcp" : "studio-heavy",
+        containerProfile: vision ? "minimal" : "dev",
         mcpServers: [{ name: runId, url, bearerToken: token }],
         budget: { maxUsd: 0.5, softWarnUsd: 0.4, timeoutMs: 45_000 },
         prompt: vision

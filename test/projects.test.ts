@@ -15,7 +15,7 @@ import { createFetchHandler } from "../src/server/fetch.ts";
 import { NodeWebhooks } from "../src/server/webhooks.ts";
 import { encryptionKey, open, randomSecret, seal } from "../src/storage/crypto.ts";
 import { ControlPlaneStore, TraceBlobStore } from "../src/storage/index.ts";
-import { LocalBlobs, LocalStoreLayer } from "../src/storage/local-store.ts";
+import { LocalBlobs, LocalStore, LocalStoreLayer } from "../src/storage/local-store.ts";
 import { PgStoreLayer, type Transaction } from "../src/storage/pg-store.ts";
 import { workerDestination } from "../src/worker/destination.ts";
 
@@ -70,12 +70,14 @@ async function exercise(t: TestContext, source?: Transaction | string) {
   const platform: { codexApiKey?: string } = {};
   const provider = crypto.randomUUID(), replacement = crypto.randomUUID(), fallback = crypto.randomUUID();
   const used: string[] = [];
+  const modes: string[] = [];
   const adapter = Layer.succeed(Harness, {
     kind: "codex",
     run: (ctx, emit) => Effect.sync(() => {
       const { runId } = ctx.config;
       const text = ctx.apiKey!;
       used.push(text);
+      modes.push(ctx.environment!.egressMode);
       ctx.trace?.({ [text]: text });
       emit({ type: "text", runId, ts: "", seq: 1, text });
       return { runId, usage: { ...emptyUsage(), costUsdNanos: 100000000 }, durationMs: 1, outcome: "completed" as const };
@@ -90,7 +92,7 @@ async function exercise(t: TestContext, source?: Transaction | string) {
       headers: { authorization: "Bearer " + token, "content-type": "application/json" } }));
   const slug = "acme-" + crypto.randomUUID();
   const path = "projects/" + slug;
-  const project = { slug, name: "Acme", defaultProfile: "light-mcp", monthlyBudgetUsd: 1.25,
+  const project = { slug, name: "Acme", defaultProfile: "minimal", monthlyBudgetUsd: 1.25,
     mcpUrls: ["https://example.test/mcp"], providerKeys: { codexApiKey: provider, managedAgentId: "agent_1" } };
   const create = (patch = {}) => call("projects", "POST", { ...project, ...patch });
   const patch = (data: unknown) => call(path, "PATCH", data);
@@ -109,10 +111,42 @@ async function exercise(t: TestContext, source?: Transaction | string) {
     assert.equal(response.status, 400);
     verify(await response.json());
   }
-  const created = await create();
+  const catalog = "environments";
+  const custom = { slug, name: "Custom", imageRef: "registry.example.org/python:v1" };
+  assert.equal((await call(catalog, "GET", undefined, "wrong")).status, 401);
+  assert.equal((await create({ defaultProfile: slug })).status, 400);
+  const added = await call(catalog, "POST", custom);
+  assert.equal(added.status, 201);
+  assert.deepEqual(await added.json(), { ...custom, egressMode: "restricted", resourceTier: "standard-1",
+    allowedHosts: [], enabled: true, runnerAvailable: false });
+  assert.equal((await call(catalog, "POST", custom)).status, 409);
+  assert.equal((await create({ defaultProfile: slug })).status, 400);
+  const edit = (data: unknown, id = slug) => call(catalog + "/" + id, "PATCH", data);
+  for (const host of ["*.example.org", "localhost", "local.internal", "a..com", "example.com.",
+    "https://example.com", "127.1", "0x7f.0.0.1", "[::1]", "169.254.169.254", "example.org:443", "user@example.org"]) {
+    assert.equal((await edit({ allowedHosts: [host] })).status, 400);
+  }
+  for (const bad of [{}, { slug }, { enabled: 1 }, { resourceTier: "large" }, { allowedHosts: [1] }, { egressMode: "open" }]) {
+    assert.equal((await edit(bad)).status, 400);
+  }
+  for (const imageRef of ["https://user:pass@example.org/image", "user:pass@example.org/image", "file:///image"]) {
+    assert.equal((await edit({ imageRef })).status, 400);
+  }
+  assert.equal((await edit({ imageRef: "registry.example.org:5000/repo/image@sha256:" + "a".repeat(64) })).status, 200);
+  const changes = { allowedHosts: ["docs.example.org"], resourceTier: "standard-3", enabled: false, imageRef: "dev" };
+  assert.deepEqual(await (await edit(changes)).json(), { ...custom, ...changes, egressMode: "restricted", runnerAvailable: true });
+  assert.equal((await create({ defaultProfile: slug })).status, 400);
+  const created = await create({ defaultProfile: "light-mcp" });
   assert.equal(created.status, 201);
   assert.equal(created.headers.get("cache-control"), "no-store");
   const { project: first, apiKey, webhookSecret } = await created.json();
+  assert.equal((await patch({ defaultProfile: slug })).status, 400);
+  assert.equal((await call(catalog, "POST", custom, apiKey)).status, 401);
+  assert.equal((await call(catalog + "/" + slug, "PATCH", { enabled: true }, apiKey)).status, 401);
+  const visible = await (await call(catalog, "GET", undefined, apiKey)).json();
+  assert.deepEqual(visible.environments.map((e: { slug: string }) => e.slug), ["dev", "minimal"]);
+  assert((await (await call(catalog)).json()).environments.some((e: { slug: string }) => e.slug === slug));
+  assert.equal(first.defaultProfile, "minimal");
   assert.match(apiKey, /^ap_live_[a-f0-9]{64}$/);
   assert.match(webhookSecret, /^whsec_/);
   assert.equal(first.apiKeyPrefix, apiKey.slice(0, 12));
@@ -129,7 +163,7 @@ async function exercise(t: TestContext, source?: Transaction | string) {
   const before = await stored();
   assert(before.providerKeysEnc && !before.providerKeysEnc.includes(provider));
   assert.equal(await Effect.runPromise(open(key, before.id, "webhook_secret", before.webhookSecretEnc!)), webhookSecret);
-  const result = await call("runs", "POST", { ...run, metadata: { message: provider } }, apiKey);
+  const result = await call("runs", "POST", { ...run, profile: "light-mcp", metadata: { message: provider } }, apiKey);
   assert.equal(result.status, 202);
   const runPath = "runs/" + (await result.json()).runId;
   await app.idle();
@@ -143,6 +177,10 @@ async function exercise(t: TestContext, source?: Transaction | string) {
   platform.codexApiKey = fallback;
   const follow = () => call(runPath + "/messages", "POST", { text: "again" }, apiKey);
   const start = () => call("runs", "POST", run, apiKey);
+  assert.equal((await edit({ enabled: false }, "minimal")).status, 200);
+  assert.equal((await start()).status, 400);
+  assert.equal((await follow()).status, 400);
+  assert.equal((await edit({ enabled: true, egressMode: "unrestricted" }, "minimal")).status, 200);
   const updated = await (await patch({ name: "New name", status: "suspended",
     providerKeys: { managedEnvironmentId: "env_1", codexApiKey: replacement } })).json();
   verify(updated);
@@ -191,6 +229,8 @@ async function exercise(t: TestContext, source?: Transaction | string) {
   assert.equal((await call(oldPath + "/messages", "POST", { text: "resume" }, rollover.apiKey)).status, 202);
   await app.idle();
   assert.equal((await (await call("projects/roll-" + slug)).json()).monthSpendUsd, 0.1);
+  assert.equal(modes[0], "restricted");
+  assert(modes.includes("unrestricted"));
   return after;
 }
 
@@ -209,7 +249,7 @@ test("SQLite cannot provision an orphaned slug from a legacy database", async t 
   t.after(() => Effect.runPromise(app.dispose));
   const result = await app.fetch(new Request("https://test/v1/projects", {
     method: "POST", headers: { authorization: "Bearer " + admin, "content-type": "application/json" },
-    body: JSON.stringify({ slug: "demo", name: "Example", defaultProfile: "light-mcp" }),
+    body: JSON.stringify({ slug: "demo", name: "Example", defaultProfile: "minimal" }),
   }));
   assert.equal(result.status, 409);
 });
@@ -238,6 +278,30 @@ if (url) test("PostgreSQL backend provisioning and tenant isolation", async t =>
   await sql.unsafe("SET ROLE agent_plane_tenant");
   await sql`SELECT set_config('app.project_id',${project.id},false)`;
   assert.deepEqual((await sql`SELECT slug FROM projects`).map(row => row.slug), [project.slug]);
+  assert.deepEqual((await sql`SELECT slug FROM environments ORDER BY slug`).map(row => row.slug), ["dev", "minimal"]);
+  await assert.rejects(sql`UPDATE environments SET enabled=true`, /permission denied/);
+  await assert.rejects(sql`INSERT INTO environments DEFAULT VALUES`, /permission denied/);
   await assert.rejects(sql`UPDATE projects SET name='forbidden'`, /permission denied/);
   await assert.rejects(sql`INSERT INTO projects DEFAULT VALUES`, /permission denied/);
+});
+
+test("SQLite upgrades legacy profiles once and preserves history and operator edits", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "upgrade-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const db = new DatabaseSync(join(dir, "plane.sqlite"));
+  try {
+    db.exec(`CREATE TABLE runs(id TEXT PRIMARY KEY, project TEXT, snapshot TEXT);
+      INSERT INTO runs VALUES ('id','demo','{"profile":"light-mcp","metadata":{"value":"light-mcp"}}');
+      INSERT INTO runs VALUES ('other','demo','{"profile":"studio-heavy"}');`);
+  } finally { db.close(); }
+  const store = new LocalStore(dir);
+  try {
+    assert.deepEqual(await Effect.runPromise(store.get("id")), { profile: "minimal", metadata: { value: "light-mcp" } });
+    assert.equal((await Effect.runPromise(store.environments(undefined, "studio-heavy")))[0]?.enabled, false);
+    await Effect.runPromise(store.patchEnvironment("minimal", { enabled: false }));
+  } finally { store.close(); }
+  const reopened = new LocalStore(dir);
+  try {
+    assert.deepEqual((await Effect.runPromise(reopened.environments("demo"))).map(e => e.slug), ["dev"]);
+  } finally { reopened.close(); }
 });

@@ -1,3 +1,5 @@
+import { slugPattern, type Environment, type EnvironmentPatch } from "../contracts/environments.ts";
+import { environmentParams, environmentRow } from "./environment-row.ts";
 import { Context, Effect, Layer } from "effect";
 import { StorageError } from "../errors.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -20,6 +22,7 @@ export class LocalStore implements ControlPlaneStore {
     this.db = new DatabaseSync(join(directory, "plane.sqlite"));
     try {
       this.db.exec(`
+      BEGIN IMMEDIATE;
       CREATE TABLE IF NOT EXISTS projects(
         id TEXT PRIMARY KEY, slug TEXT UNIQUE NOT NULL, name TEXT NOT NULL, default_profile TEXT NOT NULL,
         digest BLOB UNIQUE NOT NULL CHECK(length(digest)=32), api_key_prefix TEXT NOT NULL, mcp_urls TEXT NOT NULL,
@@ -32,13 +35,59 @@ export class LocalStore implements ControlPlaneStore {
       CREATE TABLE IF NOT EXISTS cleanup(id TEXT PRIMARY KEY REFERENCES runs(id), handle TEXT);
       CREATE INDEX IF NOT EXISTS tenant ON runs(project);
       CREATE TABLE IF NOT EXISTS events(id TEXT REFERENCES runs(id), seq INTEGER, payload TEXT, PRIMARY KEY(id,seq));
+      CREATE TABLE IF NOT EXISTS environments(
+        slug TEXT PRIMARY KEY NOT NULL CHECK(length(slug) BETWEEN 2 AND 49 AND slug GLOB '[a-z0-9]*' AND slug NOT GLOB '*[^a-z0-9-]*'),
+        name TEXT NOT NULL, image_ref TEXT NOT NULL, egress_mode TEXT NOT NULL CHECK(egress_mode IN ('restricted','unrestricted')),
+        allowed_hosts TEXT NOT NULL DEFAULT '[]' CHECK(json_type(allowed_hosts)='array'),
+        resource_tier TEXT NOT NULL DEFAULT 'standard-1' CHECK(resource_tier IN ('standard-1','standard-2','standard-3')),
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      INSERT INTO environments(slug,name,image_ref,egress_mode,resource_tier) VALUES
+        ('minimal','Minimal','minimal','restricted','standard-1'),
+        ('dev','Development','dev','restricted','standard-2')
+        ON CONFLICT(slug) DO NOTHING;
       `);
+      if (this.db.prepare("PRAGMA user_version").get()?.user_version === 0) this.db.exec(`
+        INSERT INTO environments(slug,name,image_ref,egress_mode,resource_tier,enabled)
+        SELECT 'studio-heavy','Browser and office','browser-office','restricted','standard-3',0
+        WHERE EXISTS (SELECT 1 FROM projects WHERE default_profile='studio-heavy')
+           OR EXISTS (SELECT 1 FROM runs WHERE json_extract(snapshot,'$.profile')='studio-heavy')
+        ON CONFLICT(slug) DO NOTHING;
+        UPDATE projects SET default_profile='minimal' WHERE default_profile='light-mcp';
+        UPDATE runs SET snapshot=json_set(snapshot,'$.profile','minimal') WHERE json_extract(snapshot,'$.profile')='light-mcp';
+        PRAGMA user_version=1;
+      `);
+      this.db.exec("COMMIT");
     } catch (error) {
       this.db.close();
       throw error;
     }
   }
   close() { this.db.close(); }
+
+  environments(project?: string, slug?: string) {
+    return sql(() => this.db.prepare(`SELECT * FROM environments WHERE (? IS NULL OR enabled=1)
+      AND (? IS NULL OR slug=?) ORDER BY slug`).all(project ?? null, slug ?? null, slug ?? null).map(environmentRow));
+  }
+
+  createEnvironment(value: Environment) {
+    return sql(() => {
+      const row = this.db.prepare(`INSERT INTO environments(slug,name,image_ref,egress_mode,allowed_hosts,resource_tier,enabled)
+        VALUES (?,?,?,?,?,?,?) ON CONFLICT(slug) DO NOTHING RETURNING *`).get(...environmentParams(value.slug, value));
+      return row && environmentRow(row);
+    });
+  }
+
+  patchEnvironment(slug: string, value: EnvironmentPatch) {
+    return sql(() => {
+      const [id, ...params] = environmentParams(slug, value);
+      const row = this.db.prepare(`UPDATE environments SET name=coalesce(?,name),image_ref=coalesce(?,image_ref),
+        egress_mode=coalesce(?,egress_mode),allowed_hosts=coalesce(?,allowed_hosts),resource_tier=coalesce(?,resource_tier),
+        enabled=coalesce(?,enabled),updated_at=CURRENT_TIMESTAMP WHERE slug=? RETURNING *`).get(...params, id!);
+      return row && environmentRow(row);
+    });
+  }
 
   projects({ slug, digest, includeReservations }: ProjectFilter = {}) {
     return sql(() => this.db.prepare(`SELECT p.*,
@@ -52,6 +101,7 @@ export class LocalStore implements ControlPlaneStore {
 
   saveProject(p: ProjectRecord) {
     return sql(() => {
+      if (!slugPattern.test(p.defaultProfile)) throw new StorageError();
       const args = [p.name, p.defaultProfile, p.apiKeyHash, p.apiKeyPrefix, JSON.stringify(p.mcpUrls),
         p.webhookUrl, p.webhookSecretEnc, p.providerKeysEnc, JSON.stringify(p.providers), p.monthlyBudgetNanos,
         p.status, p.id, p.slug];
@@ -93,6 +143,7 @@ export class LocalStore implements ControlPlaneStore {
 
   create(run: Run) {
     return sql(() => {
+      if (!slugPattern.test(run.profile)) throw new StorageError();
       this.db.prepare("INSERT INTO runs VALUES (?,?,?)").run(run.id, run.project, JSON.stringify(run));
     });
   }
@@ -117,6 +168,7 @@ export class LocalStore implements ControlPlaneStore {
 
   append(run: Run, event: NormalizedRunEvent) {
     return sql(() => {
+      if (!slugPattern.test(run.profile)) throw new StorageError();
       this.db.exec("BEGIN");
       try {
         this.db.prepare("INSERT INTO events VALUES (?,?,?)").run(run.id, event.seq, JSON.stringify(event));

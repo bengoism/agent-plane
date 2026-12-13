@@ -36,3 +36,19 @@ data. Remove tokens, request bodies, traces and identifying details.
 
 Keep secrets out of names, prompts, URLs, metadata and logs. See the
 [deployment checklist](docs/deploy.md) for role separation and secret setup.
+
+## Custom images
+
+[Custom Dockerfiles](docs/environments.md) are for trusted, single-tenant
+self-hosting only. The official images run as `node` with root-owned,
+read-only application files and an explicit child environment. An image
+author can still replace the runner. Agent and server share a UID, and the
+server handles runner, provider and MCP credentials. Never accept tenant
+Dockerfiles or untrusted package installers in a shared deployment.
+
+Cloudflare enforces HTTPS policy outside each agent container. Compose
+requires host-side network controls to restrict access, including access
+to private networks and metadata services. Treat catalog fields as visible
+to authenticated projects. Keep secrets out of image references and hostnames.
+Multi-tenant custom images would require isolation and an external gateway
+for egress, credential injection and metering.

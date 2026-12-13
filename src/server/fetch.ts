@@ -7,6 +7,7 @@ import { AuthError, ForbiddenError, NotFoundError, ValidationError, StorageError
 import { statuses, type Run, ControlPlaneStore, TraceBlobStore } from "../storage/index.ts";
 import { hash, message, type Options } from "./config.ts";
 import { ControlPlane, recover } from "./control-plane.ts";
+import { environmentRequest } from "./environments.ts";
 import { projectRequest } from "./projects.ts";
 import { WebhookDispatcher } from "./dispatcher.ts";
 
@@ -148,7 +149,9 @@ export async function createFetchHandler(options: Options,
     const post = req.method === "POST";
     if (get && pathname === "/healthz") return json(200, { ok: true });
     const ui = pathname === "/ui" || pathname.startsWith("/ui/");
-    const provisioning = pathname === "/v1/projects" || pathname.startsWith("/v1/projects/");
+    const catalog = pathname === "/v1/environments" || pathname.startsWith("/v1/environments/");
+    const catalogAdmin = catalog && (!get || (!!options.adminToken && inspector(req, options, loopback)));
+    const provisioning = catalogAdmin || pathname === "/v1/projects" || pathname.startsWith("/v1/projects/");
     const admin = provisioning || ui || pathname.startsWith("/v1/admin/");
     const auth = req.headers.get("authorization") ?? "";
     const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
@@ -168,10 +171,14 @@ export async function createFetchHandler(options: Options,
       }
     } else if (!project) return yield* new AuthError();
 
+    if (catalog) {
+      const input = post || req.method === "PATCH" ? yield* body(req) : undefined;
+      return json(post ? 201 : 200, yield* environmentRequest(options, project?.slug, req.method, pathname, input));
+    }
     if (provisioning) {
       const creating = post && pathname === "/v1/projects";
       const input = creating || req.method === "PATCH" ? yield* body(req) : undefined;
-      return json(creating ? 201 : 200, yield* projectRequest(options.encryptionKey, plane.saveProject, req.method, pathname, input));
+      return json(creating ? 201 : 200, yield* projectRequest(options, plane.saveProject, req.method, pathname, input));
     }
     if (get && ui) {
       const file = pathname === "/ui/app.js" ? "app.js" : pathname === "/ui/style.css" ? "style.css" :

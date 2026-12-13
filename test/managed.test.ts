@@ -10,7 +10,7 @@ import type { RunContext } from "../src/runner/harness.ts";
 const apiKey = randomUUID();
 const token = randomUUID();
 const config: RunConfig = {
-  runId: "demo", harness: "anthropic-managed", model: "claude-opus-5-5", containerProfile: "studio-heavy",
+  runId: "demo", harness: "anthropic-managed", model: "claude-opus-5-5", containerProfile: "dev",
   prompt: "hello", budget: { maxUsd: 1, softWarnUsd: 0.0001, timeoutMs: 2000 },
   mcpServers: [{ name: "alpha", url: "https://example.test/mcp", bearerToken: token }],
 };

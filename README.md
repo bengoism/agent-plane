@@ -33,7 +33,7 @@ spend and rotate client keys or webhook secrets.
 ## Get started
 
 Docker Compose starts the Node API, Run Inspector, PostgreSQL 17 with row-level
-security (RLS) and a private `light-mcp` runner. The runner includes **Codex CLI**
+security (RLS) and a private `minimal` runner. The runner includes **Codex CLI**
 and **Claude Agent SDK**. You don't need Node.js or Codex on the host.
 
 1. In a fresh checkout with Docker Compose v2 and OpenSSL, create a private config.
@@ -53,13 +53,13 @@ and **Claude Agent SDK**. You don't need Node.js or Codex on the host.
    docker compose up -d
    ```
 
-For **studio-heavy** (Playwright, Chromium and LibreOffice), uncomment
-`RUNNER_HEAVY_URL` in `.env` and run `docker compose --profile heavy up -d`.
+See [runner environments](docs/environments.md) for the optional development
+runner, browser and office tools, and custom Dockerfiles.
 
 ### Start a run
 
 For a **billable** request, choose **Projects → New project**, select
-`light-mcp` and add an Anthropic API key. Save the project key and webhook
+`minimal` and add an Anthropic API key. Save the project key and webhook
 secret when shown. In Bash, enter the **project** key when prompted.
 
 ```bash

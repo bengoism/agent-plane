@@ -17,23 +17,28 @@ test("self-host requires admin, runtime login, encryption and private runner con
   const env = {
     ADMIN_TOKEN: crypto.randomUUID(), RUNNER_SECRET: crypto.randomUUID(), ENCRYPTION_KEY: randomSecret().toString("hex"),
     DATABASE_URL: "postgres://plane_backend:" + crypto.randomUUID() + "@postgres/plane",
-    RUNNER_LIGHT_URL: "http://runner-light:8080",
+    RUNNER_ENVIRONMENTS: "minimal=http://runner-minimal:8080",
   };
   const read = (changes: NodeJS.ProcessEnv) => Effect.runPromise(selfHostConfig({ ...env, ...changes }));
   const { options, port, host, dir } = await read({});
   assert.equal(options.localInspector, false);
   assert.equal(options.adminToken, env.ADMIN_TOKEN);
   assert.deepEqual([port, host, dir], [8787, "0.0.0.0", "/data/traces"]);
-  assert.deepEqual(options.containerProfiles, ["light-mcp"]);
-  const heavy = await read({ RUNNER_HEAVY_URL: "http://runner-heavy:8080", PUBLIC_ORIGIN: "https://plane.example.org" });
-  assert.deepEqual(heavy.options.containerProfiles, ["light-mcp", "studio-heavy"]);
+  const custom = await read({ RUNNER_ENVIRONMENTS: env.RUNNER_ENVIRONMENTS + ",data-py=http://python:8080",
+    PUBLIC_ORIGIN: "https://plane.example.org" });
+  const value = { slug: "data-py", name: "Data", imageRef: "minimal", enabled: true,
+    resourceTier: "standard-1", egressMode: "restricted", allowedHosts: [] } as const;
+  assert(!options.runnerAvailable(value));
+  assert(custom.options.runnerAvailable(value));
+  assert(!custom.options.runnerAvailable({ ...value, slug: "constructor" }));
   for (const name of Object.keys(env)) await assert.rejects(read({ [name]: "" }), new RegExp(name));
   for (const changes of [
     { PORT: "65536" }, { PORT: "1.5" }, { HOST: " " }, { TRACES_DIR: "../" }, { ENCRYPTION_KEY: "invalid" },
     { DATABASE_URL: env.DATABASE_URL.replace("plane_backend", "postgres") },
     { DATABASE_URL: env.DATABASE_URL + "?user=postgres" }, { PUBLIC_ORIGIN: "http://proxy" },
-    { RUNNER_HEAVY_URL: "http://user:pass@runner" }, { RUNNER_LIGHT_URL: "file:///tmp" },
-    { RUNNER_LIGHT_URL: "https://runner/path" }, { ADMIN_TOKEN: " " }, { CODEX_API_KEY: "test\n" },
+    { RUNNER_ENVIRONMENTS: "aa=http://user:pass@runner" }, { RUNNER_ENVIRONMENTS: "aa=file:///tmp" },
+    { RUNNER_ENVIRONMENTS: "aa=http://a,aa=http://b" }, { RUNNER_ENVIRONMENTS: "a_a=http://a" },
+    { RUNNER_ENVIRONMENTS: "aa=https://runner/path" }, { ADMIN_TOKEN: " " }, { CODEX_API_KEY: "test\n" },
   ]) await assert.rejects(read(changes), new RegExp(Object.keys(changes)[0]!));
 });
 
@@ -71,7 +76,7 @@ test("self-host protects loopback, checks proxy origins and rejects missing prof
   const { options } = await Effect.runPromise(selfHostConfig({
     ADMIN_TOKEN: crypto.randomUUID(), RUNNER_SECRET: crypto.randomUUID(), ENCRYPTION_KEY: randomSecret().toString("hex"),
     DATABASE_URL: "postgres://plane_backend:" + crypto.randomUUID() + "@postgres/plane",
-    RUNNER_LIGHT_URL: "http://runner-light:8080", PUBLIC_ORIGIN: origin,
+    RUNNER_ENVIRONMENTS: "minimal=http://runner-minimal:8080", PUBLIC_ORIGIN: origin,
   }));
   const app = await createControlServer(options, LocalStoreLayer(dir));
   t.after(() => app.close());
@@ -86,17 +91,10 @@ test("self-host protects loopback, checks proxy origins and rejects missing prof
   const headers = { authorization: "Bearer " + options.adminToken, "content-type": "application/json", origin };
   const create = (origin: string) => fetch(base + "/v1/projects", {
     method: "POST", headers: { ...headers, origin },
-    body: JSON.stringify({ slug: "demo", name: "Demo", defaultProfile: "studio-heavy" }),
+    body: JSON.stringify({ slug: "demo", name: "Demo", defaultProfile: "dev" }),
   });
   assert.equal((await create("https://other.example.org")).status, 403);
   const response = await create(origin);
-  assert.equal(response.status, 201);
-  const { apiKey } = await response.json();
-  const result = await fetch(base + "/v1/runs", {
-    method: "POST", headers: { ...headers, authorization: "Bearer " + apiKey },
-    body: JSON.stringify({ harness: "codex", model: "gpt-6.3-astra", prompt: "go",
-      budget: { maxUsd: 1, softWarnUsd: 0.8, timeoutMs: 1000 } }),
-  });
-  assert.equal(result.status, 400);
-  assert.deepEqual(await result.json(), { error: "Unconfigured container profile" });
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { error: "Environment unavailable" });
 });

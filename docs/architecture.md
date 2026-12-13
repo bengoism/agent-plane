@@ -74,7 +74,7 @@ Only the first three fields are required in this example.
 {
   "slug": "alpha",
   "name": "Alpha",
-  "defaultProfile": "light-mcp",
+  "defaultProfile": "minimal",
   "monthlyBudgetUsd": 25,
   "mcpUrls": ["https://tools.example.com/mcp"]
 }
@@ -257,18 +257,21 @@ and `npm run db:status`. Bootstrap creates a separate non-owner runtime login,
 
 ### Per-turn containers
 
-| Profile | Container contents and network |
-| --- | --- |
-| `studio-heavy` | standard-3 with Python, LibreOffice, Poppler, Chromium, Playwright and fonts. Use `process.env.CHROMIUM_PATH` as Playwright's executable path. Internet enabled. |
-| `light-mcp` | standard-1 with the two runners and CA certificates. Internet disabled. [HTTPS intercepts](https://developers.cloudflare.com/containers/configuration/outbound-traffic/) allow only the selected provider and this turn's MCP origins. The proxy streams image responses including base64 JPEG. |
+The [environment catalog](environments.md) separates image, resource tier and
+HTTPS policy. Admins can read, insert and update rows. Tenant RLS exposes
+only enabled environments for reading. At admission the coordinator checks
+the project default against the catalog and configured backend, then passes
+the current policy to the runner Durable Object. A single class selects
+`minimal` or `dev` by image reference. Both start with direct Internet access
+disabled. HTTPS interception checks each origin against the turn policy.
 
-Webhook delivery uses a separate on-demand `standard-1` instance of the studio
+Webhook delivery uses a separate on-demand `standard-1` instance of the minimal
 image in webhook-only mode. It receives signed payloads over an authenticated
 internal request and connects directly to the checked public IP using the
 original TLS hostname. Allow for cold starts in delivery latency and cost.
 
 Both images run as the unprivileged Node user. Neither adapter grants general
-shell access. Installing studio software does not expose it as an agent tool.
+shell access. Installing additional software does not expose it as an agent tool.
 The private runner accepts authenticated `POST /internal/runs` and
 `POST /internal/runs/:id/cancel`. Never publish its port.
 
@@ -287,7 +290,7 @@ Follow the [Docker Compose guide](self-host.md) for a single-host setup.
   ├─ DiskBlobStoreLayer → traces volume
   ├─ NodeWebhooks → validated HTTPS address
   ├─ Anthropic Managed Agents API
-  └─ HttpContainerHarnessLayer → runner-light or runner-heavy
+  └─ HttpContainerHarnessLayer → RUNNER_ENVIRONMENTS[project.defaultProfile]
 ```
 
 The [Node entry point](../src/server/self-host.ts) runs one coordinator per
@@ -335,7 +338,7 @@ the current directory. Use a fresh output directory for each run. Example withou
   "runId": "demo",
   "harness": "codex",
   "model": "gpt-6.3-astra",
-  "containerProfile": "light-mcp",
+  "containerProfile": "minimal",
   "prompt": "Reply only OK.",
   "budget": { "maxUsd": 0.5, "softWarnUsd": 0.4, "timeoutMs": 45000 },
   "mcpServers": []

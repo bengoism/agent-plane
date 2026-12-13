@@ -1,3 +1,4 @@
+import type { Environment, EnvironmentPatch } from "../contracts/environments.ts";
 import { Context, type Effect } from "effect";
 import type { StorageError } from "../errors.ts";
 import type { ContainerProfile, HarnessKind, NormalizedRunEvent, Usage } from "../contracts/index.ts";
@@ -66,6 +67,9 @@ export interface ProjectRecord {
 export type ProjectFilter = { slug?: string; digest?: Buffer; includeReservations?: boolean };
 
 export interface ControlPlaneStore {
+  environments(project?: string, slug?: string): Stored<Environment[]>;
+  createEnvironment(value: Environment): Stored<Environment | undefined>;
+  patchEnvironment(slug: string, values: EnvironmentPatch): Stored<Environment | undefined>;
   projects(filter?: ProjectFilter): Stored<ProjectRecord[]>;
   // Revision 0 inserts, subsequent writes compare and advance the revision.
   saveProject(record: ProjectRecord): Stored<boolean>;

@@ -29,7 +29,9 @@ in standard padded base64. Keep the same key across deployments and restores.
 Replacing it requires re-encrypting every project secret first.
 
 The default database has no projects. To seed projects during bootstrap,
-append `--projects alpha:studio-heavy,beta:light-mcp`. The output file then
+append `--projects alpha:dev,beta:minimal`. The bootstrap checks enabled
+environments against the two stock image references, or against the mapped
+slugs if you supply `RUNNER_ENVIRONMENTS` for self-hosting. The output file
 includes credentials such as `PROJECT_ALPHA_API_KEY` and
 `PROJECT_ALPHA_WEBHOOK_SECRET`. Use `--force` with the original file to
 retry. Subsequent UI rotations supersede those saved project credentials.
@@ -98,10 +100,16 @@ for (const path of ["/ui", "/v1/projects"]) {
 JS
 ```
 
+Wrangler builds a local `agent-plane-runner-base:local` for the development
+image, then builds both named images for `RunnerContainer`. Use a Docker
+builder with access to local tags. Drain active turns before the v2 Durable
+Object migration removes the two previous runner classes. The coordinator
+is unchanged. Review [environment upgrades](environments.md#upgrade).
+
 ## 5. Provision projects
 
 Sign in at `/ui` as `admin` with `ADMIN_TOKEN`. Use **Projects → New project**
-or [POST /v1/projects](architecture.md#provision-a-project). Choose a profile,
+or [POST /v1/projects](architecture.md#provision-a-project). Choose an enabled environment,
 set trusted HTTPS endpoints and a [monthly USD limit](metering.md#monthly-budgets), then add provider keys
 if needed. Save the API key and webhook secret when shown. Send only the
 project key to the run API. Keep administrator access separate from clients.

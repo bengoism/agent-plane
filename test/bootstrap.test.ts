@@ -57,7 +57,7 @@ test("migrate sorts files, rolls back the batch and ledger, skips repeats and re
 
 test("bootstrap reuses private credentials, hashes raw bytes and authenticates through PgStoreLayer and Fetch", async t => {
   const { db, database, out } = await setup(t);
-  const run = (force = false, projects = ["alpha:studio-heavy,beta:light-mcp"]) => Effect.runPromise(bootstrap(database, { out, force, projects }));
+  const run = (force = false, projects = ["alpha:dev,beta:minimal"]) => Effect.runPromise(bootstrap(database, { out, force, projects }));
   await run();
   assert.equal((await stat(out)).mode & 0o777, 0o600);
   const file = await readFile(out, "utf8");
@@ -69,8 +69,12 @@ test("bootstrap reuses private credentials, hashes raw bytes and authenticates t
   await run(true);
   assert(file === await readFile(out, "utf8"));
   assert.deepEqual((await db.query("SELECT slug, default_profile, octet_length(api_key_hash) AS bytes FROM projects ORDER BY slug")).rows,
-    [{ slug: "alpha", default_profile: "studio-heavy", bytes: 32 }, { slug: "beta", default_profile: "light-mcp", bytes: 32 }]);
-  await run(true, ["third:light-mcp"]);
+    [{ slug: "alpha", default_profile: "dev", bytes: 32 }, { slug: "beta", default_profile: "minimal", bytes: 32 }]);
+  await db.exec("INSERT INTO environments(slug,name,image_ref,egress_mode) VALUES ('custom','Custom','other','restricted')");
+  await assert.rejects(run(true, ["alpha:custom"]), /Environment unavailable/);
+  await assert.rejects(run(true, ["alpha:unknown"]), /Environment unavailable/);
+  await Effect.runPromise(bootstrap(database, { out, force: true, projects: ["third:custom"],
+    runnerEnvironments: "custom=http://runner-custom:8080" }));
   const updated = parseEnv(await readFile(out, "utf8"));
   assert(updated.PROJECT_ALPHA_API_KEY === env.PROJECT_ALPHA_API_KEY && updated.PROJECT_THIRD_API_KEY);
   assert.equal(updated.ENCRYPTION_KEY, env.ENCRYPTION_KEY);
@@ -101,7 +105,7 @@ test("bootstrap isolates SQL metacharacters, rejects symlinks and rolls back uns
   await run();
   assert(parseEnv(await readFile(out, "utf8")).PLANE_BACKEND_PASSWORD === password);
   assert.equal((await db.query("SELECT * FROM projects")).rows.length, 0);
-  await Effect.runPromise(bootstrap(database, { out, force: true, projects: ["alpha:light-mcp,beta:studio-heavy"] }));
+  await Effect.runPromise(bootstrap(database, { out, force: true, projects: ["alpha:minimal,beta:dev"] }));
   assert.deepEqual((await db.query("SELECT rolcanlogin, rolinherit, rolbypassrls FROM pg_roles WHERE rolname='plane_backend'")).rows,
     [{ rolcanlogin: true, rolinherit: false, rolbypassrls: false }]);
   const alias = join(dir, "alias");
@@ -124,7 +128,7 @@ test("database-only bootstrap repeats without changing existing projects or gene
   assert.equal((await db.query("SELECT * FROM projects")).rows.length, 0);
   await assert.rejects(stat(out), { code: "ENOENT" });
   await Effect.runPromise(bootstrap(database, { out, password: env.PLANE_BACKEND_PASSWORD,
-    encryptionKey: env.ENCRYPTION_KEY, projects: ["alpha:light-mcp"] }));
+    encryptionKey: env.ENCRYPTION_KEY, projects: ["alpha:minimal"] }));
   const before = (await db.query("SELECT * FROM projects")).rows;
   assert((await run()).every(line => line.startsWith("applied ")));
   assert.deepEqual((await db.query("SELECT * FROM projects")).rows, before);

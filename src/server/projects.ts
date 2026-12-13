@@ -1,14 +1,15 @@
 import { Effect, Schema as S } from "effect";
-import { decode, RunContract } from "../contracts/index.ts";
+import { profileSlug as defaultProfile } from "../contracts/environments.ts";
+import { decode } from "../contracts/index.ts";
 import { ConflictError, CryptoError, NotFoundError, type StorageError } from "../errors.ts";
 import { ControlPlaneStore, type ProjectRecord } from "../storage/index.ts";
 import { newCredentials, open, seal } from "../storage/crypto.ts";
-import { hash, money } from "./config.ts";
+import { requireEnvironment } from "./environments.ts";
+import { hash, money, type Options } from "./config.ts";
 import { WebhookDispatcher } from "./dispatcher.ts";
 
 const slug = S.String.check(S.isPattern(/^[a-z0-9][a-z0-9-]{1,48}$/));
 const name = S.Trim.check(S.isMinLength(1), S.isMaxLength(120), S.isPattern(/^[^\x00-\x1f]+$/u));
-const defaultProfile = RunContract.fields.containerProfile;
 const https = S.String.check(S.isMaxLength(2048), S.makeFilter(raw => {
   const url = URL.parse(raw);
   return !!url && /^https:\/\/[^/\\\s?#]/.test(raw) && !/[\s\\#\x00-\x1f]/.test(raw) &&
@@ -82,9 +83,10 @@ const configure = Effect.fnUntraced(function*(key: CryptoKey, p: ProjectRecord, 
   return false;
 });
 
-export const provision = Effect.fnUntraced(function*(key: CryptoKey, body: unknown) {
+export const provision = Effect.fnUntraced(function*(key: CryptoKey, body: unknown, available?: Options["runnerAvailable"]) {
   const input = yield* decode(create, body);
   const { slug, name, defaultProfile } = input;
+  yield* requireEnvironment(defaultProfile, available);
   const { apiKey, webhookSecret } = newCredentials();
   const id = crypto.randomUUID();
   const p: ProjectRecord = {
@@ -100,12 +102,13 @@ export const provision = Effect.fnUntraced(function*(key: CryptoKey, body: unkno
   return { project: view(yield* lookup(slug)), apiKey, webhookSecret };
 });
 
-export const projectRequest = Effect.fnUntraced(function*(key: CryptoKey,
+export const projectRequest = Effect.fnUntraced(function*(options: Options,
   save: (p: ProjectRecord, managedChanged: boolean) => Effect.Effect<boolean, ConflictError | StorageError>,
   method: string, path: string, body?: unknown) {
+  const { encryptionKey: key, runnerAvailable } = options;
   if (path === "/v1/projects") {
     if (method === "GET") return { projects: (yield* (yield* ControlPlaneStore).projects()).map(view) };
-    if (method === "POST") return yield* provision(key, body);
+    if (method === "POST") return yield* provision(key, body, runnerAvailable);
     return yield* new NotFoundError();
   }
   const match = /^\/v1\/projects\/([\w-]+)(?:\/(rotate-key|rotate-webhook-secret))?$/.exec(path);
@@ -116,7 +119,9 @@ export const projectRequest = Effect.fnUntraced(function*(key: CryptoKey,
   let result;
   let managedChanged = false;
   if (!action && method === "PATCH") {
-    managedChanged = yield* configure(key, p, yield* decode(patch, body));
+    const input = yield* decode(patch, body);
+    if (input.defaultProfile) yield* requireEnvironment(input.defaultProfile, runnerAvailable);
+    managedChanged = yield* configure(key, p, input);
   } else if (method === "POST" && action === "rotate-key") {
     const { apiKey } = newCredentials();
     p.apiKeyHash = hash(apiKey);

@@ -4,8 +4,10 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseArgs, parseEnv } from "node:util";
 import { Effect } from "effect";
+import { canonicalProfile, slugPattern, stockImage } from "../src/contracts/environments.ts";
 import { ProvisionError } from "../src/errors.ts";
 import { encryptionKey, seal, newCredentials } from "../src/storage/crypto.ts";
+import { runnerOrigins } from "../src/server/runner-origins.ts";
 import { hash } from "../src/server/config.ts";
 import { migrate, type MigrationDatabase, type MigrationTx } from "../src/storage/migrate.ts";
 import { runCli } from "./migrate.ts";
@@ -14,6 +16,7 @@ interface Options {
   out: string;
   force?: boolean;
   projects?: string[];
+  runnerEnvironments?: string;
   password?: string;
   encryptionKey?: string;
 }
@@ -23,11 +26,11 @@ const fail = (message: string): never => { throw new ProvisionError({ message })
 function profiles(args: string[] = []) {
   const result = new Map<string, string>();
   for (const spec of args.flatMap(a => a.split(","))) {
-    const [slug, profile] = spec.split(":");
-    if (!slug || !/^[a-z0-9][a-z0-9-]{1,48}:(?:studio-heavy|light-mcp)$/.test(spec) || result.has(slug)) {
-      fail("Use --projects alpha:light-mcp,beta:studio-heavy (one entry per slug)");
+    const [slug, profile, extra] = spec.split(":");
+    if (!slug || !profile || extra !== undefined || !slugPattern.test(slug) || !slugPattern.test(profile) || result.has(slug)) {
+      fail("Use --projects alpha:minimal,beta:dev (one entry per slug)");
     }
-    result.set(slug!, profile!);
+    result.set(slug!, canonicalProfile(profile!));
   }
   return result;
 }
@@ -145,7 +148,12 @@ export const bootstrap = Effect.fnUntraced(function*(database: MigrationDatabase
         (await tx.query("SELECT 1 FROM projects WHERE webhook_secret_enc IS NOT NULL OR provider_keys_enc IS NOT NULL LIMIT 1")).length) {
       fail("Existing encrypted projects require the original bootstrap file or ENCRYPTION_KEY");
     }
+    const origins = options.runnerEnvironments === undefined ? undefined : runnerOrigins(options.runnerEnvironments);
     for (const seed of seeds) {
+      const [row] = await tx.query("SELECT image_ref FROM environments WHERE slug=$1 AND enabled", [seed[1]!]);
+      if (!row || !(origins ? Object.hasOwn(origins, seed[1]!) : stockImage({ imageRef: String(row.image_ref) }))) {
+        fail("Environment unavailable");
+      }
       const rows = await tx.query(`INSERT INTO projects(id, slug, name, default_profile, api_key_hash, api_key_prefix, webhook_secret_enc)
         VALUES ($1,$1,$1,$2,decode($3, 'hex'),$4,decode($5,'hex'))
         ON CONFLICT (slug) DO UPDATE SET default_profile = excluded.default_profile,

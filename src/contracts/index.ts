@@ -1,3 +1,4 @@
+import { environmentSlug } from "./environments.ts";
 import { Effect, Schema as S } from "effect";
 import { ValidationError } from "../errors.ts";
 
@@ -31,7 +32,7 @@ export const RunContract = S.Struct({
   runId: label,
   harness: S.Literals(["codex", "claude-sdk", "anthropic-managed"]),
   model: S.NonEmptyString,
-  containerProfile: S.Literals(["studio-heavy", "light-mcp"]),
+  containerProfile: environmentSlug,
   prompt: S.Trim.check(S.isMinLength(1)),
   budget,
   mcpServers: S.Array(serverSpec).check(S.makeFilter(list => new Set(list.map(s => s.name)).size === list.length)),

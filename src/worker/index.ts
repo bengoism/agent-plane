@@ -1,6 +1,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { DurableObjectState, Fetcher, Hyperdrive, R2Bucket, Request as WorkerRequest } from "@cloudflare/workers-types";
 import { Effect, Layer, Schedule, Schema as S } from "effect";
+import { runnerPolicy, stockImage } from "../contracts/environments.ts";
 import { RunContract } from "../contracts/index.ts";
 import { HarnessError } from "../errors.ts";
 import { encryptionKey } from "../storage/crypto.ts";
@@ -8,7 +9,7 @@ import { workerWebhooks } from "./destination.ts";
 import { createFetchHandler } from "../server/fetch.ts";
 import { PgStoreLayer } from "../storage/pg-store.ts";
 import { R2BlobStoreLayer } from "../storage/r2-store.ts";
-import { CloudflareContainerHarnessLayer, type Bindings, type ContainerBinding } from "./container-harness.ts";
+import { CloudflareContainerHarnessLayer, egress, permits, webhookStart, type Policy, type Bindings, type ContainerBinding } from "./container-harness.ts";
 
 interface Env extends Bindings {
   CONTROL: ContainerBinding;
@@ -68,20 +69,18 @@ export default {
   },
 };
 
-type Policy = { origins: string[] };
-export class LightEgress extends WorkerEntrypoint<Env, Policy> {
+export class RunnerEgress extends WorkerEntrypoint<Env, Policy> {
   async fetch(request: WorkerRequest) {
     const url = new URL(request.url);
-    if (url.protocol !== "https:" || !this.ctx.props.origins.includes(url.origin)) {
+    if (!permits(url, this.ctx.props)) {
       return new Response(null, { status: 403 }) as unknown as import("@cloudflare/workers-types").Response;
     }
     return fetch(request as unknown as Request, { redirect: "manual" }) as unknown as Promise<import("@cloudflare/workers-types").Response>;
   }
 }
 
-type Exports = { LightEgress(options: { props: Policy }): Fetcher };
-class RunnerContainer {
-  protected light = false;
+type Exports = { RunnerEgress(options: { props: Policy }): Fetcher };
+export class RunnerContainer {
   private state: DurableObjectState;
   private env: Env;
   private cancelled = false;
@@ -94,6 +93,7 @@ class RunnerContainer {
     const forward = () => {
       const req = new Request("http://container" + path, request);
       req.headers.delete("host");
+      req.headers.delete("x-runner-policy");
       return container.getTcpPort(8080).fetch(req as unknown as WorkerRequest) as unknown as Promise<Response>;
     };
     try {
@@ -103,26 +103,21 @@ class RunnerContainer {
         if (container.running) await container.destroy();
         return new Response(null, { status: 204 });
       }
-      if (path === "/internal/webhook" && !this.light) {
+      if (path === "/internal/webhook") {
         // A separate named instance, isolated from every run. Only signed bytes
         // enter this container, never the webhook signing key or provider keys.
-        if (!container.running) container.start({ image: container.images.base!, enableInternet: true,
-          instance: "standard-1", env: { RUNNER_SECRET: this.env.RUNNER_SECRET, WEBHOOK_ONLY: "1" } });
+        if (!container.running) container.start(webhookStart(container.images.minimal!, this.env.RUNNER_SECRET));
       } else {
         const config = S.decodeUnknownSync(RunContract)(await request.clone().json());
         if (this.cancelled || container.running) return new Response(null, { status: 409 });
-        const codex = config.harness === "codex";
-        if (!request.headers.get("x-provider-api-key")) return new Response(null, { status: 422 });
-        if (this.light) {
-          const origins = [...new Set([codex ? "https://api.openai.com" : "https://api.anthropic.com",
-            ...config.mcpServers.map(s => new URL(s.url).origin)])];
-          const handler = (this.state.exports as Exports).LightEgress({ props: { origins } });
-          for (const origin of origins) await container.interceptOutboundHttps(new URL(origin).hostname, handler);
-        }
+        const policy = S.decodeUnknownSync(runnerPolicy)(JSON.parse(request.headers.get("x-runner-policy") ?? "null"));
+        if (!request.headers.get("x-provider-api-key") || !stockImage(policy)) return new Response(null, { status: 422 });
+        const { origins, unrestricted, hosts } = egress(config, policy);
+        const handler = (this.state.exports as Exports).RunnerEgress({ props: { origins, unrestricted } });
+        for (const host of hosts) await container.interceptOutboundHttps(host, handler);
         if (this.cancelled) return new Response(null, { status: 409 });
-        container.start({ image: container.images.base!, enableInternet: !this.light,
-          instance: this.light ? "standard-1" : "standard-3",
-          env: { RUNNER_SECRET: this.env.RUNNER_SECRET } });
+        container.start({ image: container.images[policy.imageRef]!, enableInternet: false, instance: policy.resourceTier,
+          env: { RUNNER_SECRET: this.env.RUNNER_SECRET, NODE_EXTRA_CA_CERTS: "/etc/cloudflare/certs/cloudflare-containers-ca.crt" } });
       }
       await container.setInactivityTimeout(30000);
       const probe = Effect.tryPromise({
@@ -145,6 +140,3 @@ class RunnerContainer {
     }
   }
 }
-
-export class StudioHeavyContainer extends RunnerContainer {}
-export class LightMcpContainer extends RunnerContainer { protected override light = true; }

@@ -12,10 +12,13 @@ import { ControlPlaneStore, TraceBlobStore, type CleanupHandle, type ProjectReco
 import { create, hash, validateInput, type Options } from "./config.ts";
 import { AnthropicManagedHarnessAdapter } from "../runner/anthropic-managed-adapter.ts";
 import { open } from "../storage/crypto.ts";
+import type { Environment } from "../contracts/environments.ts";
+import { requireEnvironment } from "./environments.ts";
 import { providerKeys } from "./projects.ts";
 import { WebhookDispatcher, type Notification } from "./dispatcher.ts";
 
 interface Job {
+  environment: Environment;
   run: Run;
   projectId: string;
   config: RunConfig;
@@ -234,7 +237,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
         ...config.budget, maxUsd: (maxUsdNanos - prior) / 1e9,
         softWarnUsd: Math.max(1, Math.round(softWarnUsd * 1e9) - prior) / 1e9,
       } },
-      secrets, apiKey: job.apiKey,
+      environment: job.environment, secrets, apiKey: job.apiKey,
       session: run.externalSessionId ? { id: run.externalSessionId, vault: job.vault, usage: base } : undefined,
       onVault: vault => store.saveHandle({ runId, session: "", vault }, run.project).pipe(
         Effect.tap(() => Effect.sync(() => { job.vault = vault; }))),
@@ -350,9 +353,6 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
       return yield* new MonthlyBudgetExceededError();
     }
     yield* validateInput(input, project, options.allowLocalWebhooks);
-    if (harness !== "anthropic-managed" && options.containerProfiles && !options.containerProfiles.includes(project.defaultProfile)) {
-      return yield* new ValidationError({ message: "Unconfigured container profile" });
-    }
     const ready = yield* prepare(project, token, input);
     const { secrets } = ready;
     if (evalGroupId && mask(evalGroupId, secrets) !== evalGroupId) {
@@ -360,6 +360,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     }
     return yield* admission(project.id)(Effect.gen(function*() {
       const current = yield* recheck(project, token);
+      const environment = yield* requireEnvironment(current.defaultProfile, options.runnerAvailable, current.slug);
       const maxUsdNanos = yield* limit(current, harness, Math.round(input.budget.maxUsd * 1e9));
       const maxUsd = maxUsdNanos / 1e9;
       const budget = { ...input.budget, maxUsd, softWarnUsd: Math.min(input.budget.softWarnUsd, maxUsd) };
@@ -373,7 +374,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
         startedAt: now, createdAt: now, durationMs: 0, lastSeq: 0, toolCalls: 0,
       };
       const config = { runId: id, harness, model, containerProfile: profile, budget, prompt, mcpServers };
-      const job: Job = { run, projectId: project.id, config, ...ready, trace: [], busy: true };
+      const job: Job = { run, environment, projectId: project.id, config, ...ready, trace: [], busy: true };
       if (closed) return yield* new UnavailableError({ message: "Shutting down" });
       yield* Effect.uninterruptible(store.create(run).pipe(Effect.tap(() => Effect.sync(() => {
         jobs.set(id, job);
@@ -396,6 +397,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     const ready = yield* prepare(project, token, job.config);
     yield* admission(project.id)(Effect.gen(function*() {
       const current = yield* recheck(project, token);
+      const environment = yield* requireEnvironment(current.defaultProfile, options.runnerAvailable, current.slug);
       const max = yield* limit(current, job.run.harness, job.run.maxUsdNanos, job.run.usage.costUsdNanos);
       if (job.busy || jobs.get(id) !== job || closed) return yield* new ConflictError({ message: "No resumable session" });
       const { run, config } = job;
@@ -408,7 +410,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
       yield* store.append(next, { type: "run.started", harness: run.harness, model: run.model,
         runId: id, seq: next.lastSeq, ts: next.startedAt });
       if (job.expiry) yield* Fiber.interrupt(job.expiry);
-      Object.assign(job, ready, { run: next, secrets: [...new Set([...job.secrets, ...ready.secrets])] });
+      Object.assign(job, ready, { environment, run: next, secrets: [...new Set([...job.secrets, ...ready.secrets])] });
       job.config = { ...config, budget: { ...config.budget, maxUsd: max / 1e9,
         softWarnUsd: Math.min(config.budget.softWarnUsd, max / 1e9) },
         prompt: run.harness !== "anthropic-managed"

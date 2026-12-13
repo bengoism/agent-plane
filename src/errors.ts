@@ -5,12 +5,12 @@ export class ForbiddenError extends Data.TaggedError("ForbiddenError") {}
 export class NotFoundError extends Data.TaggedError("NotFoundError") {}
 export class ValidationError extends Data.TaggedError("ValidationError")<{
   message: "Invalid request" | "Invalid JSON" | "Invalid filter" | "Invalid event cursor"
-    | "Unconfigured container profile" | "Invalid eval group" | "Unconfigured MCP URL" | "Webhook signing unavailable";
+    | "Environment unavailable" | "Invalid eval group" | "Unconfigured MCP URL" | "Webhook signing unavailable";
 }> {}
 export class ContentTypeError extends Data.TaggedError("ContentTypeError") {}
 export class PayloadTooLargeError extends Data.TaggedError("PayloadTooLargeError") {}
 export class ConflictError extends Data.TaggedError("ConflictError")<{
-  message: "No resumable session" | "Run is not active" | "Project already exists" | "Project changed, retry"
+  message: "No resumable session" | "Run is not active" | "Environment already exists" | "Project already exists" | "Project changed, retry"
     | "Managed run is active" | "Managed cleanup pending";
 }> {}
 export class UnavailableError extends Data.TaggedError("UnavailableError")<{
