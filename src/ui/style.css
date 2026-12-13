@@ -1,0 +1,80 @@
+:root {
+  font: 15px/1.5 system-ui, sans-serif;
+  color: #172729;
+  background: #f6f8f8;
+  font-variant-numeric: tabular-nums;
+  --line: #dce4e4;
+  --green: #006952;
+}
+* { box-sizing: border-box; min-width: 0; }
+body { margin: 0; overflow-wrap: anywhere; }
+header { background: white; border-bottom: 1px solid var(--line); }
+nav, main { width: min(1160px, 92%); margin: auto; }
+nav, .brand, .heading, .context, .budget { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+nav { height: 66px; gap: 32px; }
+.brand { color: #152c2c; font-size: 18px; letter-spacing: -.6px; gap: 10px; }
+svg { color: var(--green); }
+nav span, .count, button, .heading > a:last-child:not(:first-child) { margin-left: auto; }
+nav span, .muted, .context, small, .count { color: #526669; }
+nav span, .muted, .event small, pre { font: 13px/1.55 ui-monospace, monospace; }
+main { margin: 36px auto 80px; }
+a { color: var(--green); text-decoration: none; font-weight: 620; }
+a:hover { text-decoration: underline; }
+h1, h2 { font-weight: 620; letter-spacing: -.04em; margin: 0; }
+h1 { font-size: clamp(26px, 4vw, 36px); }
+h2 { font-size: 22px; }
+.heading { margin: 16px 0; }
+.context { gap: 12px; font-size: 14px; }
+.panel, input, select, button { background: white; border: 1px solid var(--line); border-radius: 10px; }
+label, small { font-size: 13px; font-weight: 500; }
+input, select, button { display: block; font-size: 16px; padding: 9px; border-radius: 6px; }
+input, select { margin-top: 6px; color: inherit; width: 100%; height: 42px; }
+button { cursor: pointer; color: #a42b24; padding: 9px 16px; }
+.filters, .compare, .stats, .row, .event { display: grid; align-items: center; gap: 16px; }
+.filters { grid-template-columns: repeat(4,1fr); margin: 0 0 24px; }
+.row { grid-template-columns: .8fr 1.7fr 1.3fr .8fr .8fr 1.2fr 1fr; padding: 20px; font-size: 14px; }
+.row + .row, .event + .event { border-top: 1px solid var(--line); }
+.columns { padding-block: 13px; }
+.row:not(.columns):hover { background: #f9fbfb; }
+.row strong { font-weight: 550; }
+.model small, .metric small { display: block; }
+.row .metric small { display: none; }
+.status { width: fit-content; color: #42575b; background: #eef1f2; font-size: 13px; font-weight: 600; padding: 4px 10px; border-radius: 6px; }
+.completed { background: #e2f5eb; color: #126344; }
+.running { background: #e6efff; color: #2257ad; }
+.failed, .budget_exceeded { background: #fff0e8; color: #9c3e13; }
+.stats { grid-template-columns: repeat(5, 1fr); padding: 22px; font-size: 18px; }
+.budget { padding: 0 22px 22px; }
+progress { flex: 1; height: 10px; accent-color: var(--green); }
+.event { padding: 16px 22px; grid-template-columns: 114px 1fr; align-items: start; }
+summary { font-weight: 620; cursor: pointer; }
+summary small { margin-left: 12px; }
+.payload p, pre, .variant p { margin: 6px 0 0; white-space: pre-wrap; }
+pre { background: #f4f7f7; padding: 12px; }
+.payload p:empty { display: none; }
+.compare { grid-template-columns: repeat(2, 1fr); align-items: stretch; }
+.variant, .empty { padding: 24px; }
+.variant .heading { font-size: 21px; }
+.variant .stats { padding: 0; grid-template-columns: repeat(3, 1fr); font-size: 16px; }
+.variant .delta { background: #ecf5f2; color: #175c4c; padding: 12px; margin: 22px 0; border-radius: 6px; font-weight: 550; }
+@media (max-width: 960px) {
+  .columns { display: none; }
+  .row { grid-template-columns: repeat(3, 1fr); padding: 16px; gap: 12px; }
+  .row .metric small { display: block; }
+  .row:nth-child(2) { border-top: 0; }
+  .model { grid-column: 1 / 3; grid-row: 1; }
+  .row > strong { grid-column: 3; grid-row: 1; }
+  .stats { grid-template-columns: repeat(3, 1fr); }
+}
+@media (max-width: 740px) {
+  nav { gap: 14px; }
+  main { margin-top: 22px; }
+  .filters, .stats, .variant .stats { grid-template-columns: repeat(2, 1fr); }
+  .compare { grid-template-columns: 1fr; }
+  .event { grid-template-columns: 1fr; gap: 4px; padding: 14px; }
+  .heading { gap: 10px; }
+  .variant, .stats { padding: 16px; }
+  .stats { font-size: 16px; }
+  .row .metric:last-of-type { grid-column: span 2; }
+}
+.context span + span:not(.status)::before { content: "·"; margin-right: 12px; }

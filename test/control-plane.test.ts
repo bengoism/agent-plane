@@ -1,0 +1,350 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { gunzipSync } from "node:zlib";
+import { createServer } from "node:http";
+import type { HarnessAdapter, RunContext, Emit } from "../src/runner/harness.ts";
+import type { EventBody, NormalizedRunEvent } from "../src/contracts/index.ts";
+import { emptyUsage } from "../src/runner/meter.ts";
+import { AnthropicManagedHarnessAdapter } from "../src/runner/anthropic-managed-adapter.ts";
+import { recover } from "../src/server/control-plane.ts";
+import { createControlServer } from "../src/server/http.ts";
+import { hash, type Project } from "../src/server/config.ts";
+import { LocalStore, LocalBlobs } from "../src/storage/local-store.ts";
+
+const spec = {
+  harness: "codex", model: "gpt-6.3-astra", prompt: "hello", evalGroupId: "pair",
+  budget: { maxUsd: 1, softWarnUsd: 0.4, timeoutMs: 5000 },
+};
+const managed = { ...spec, harness: "anthropic-managed", model: "claude-opus-5-5" };
+const usage = { ...emptyUsage(), inputTokens: 62500, costUsdNanos: 500000000 };
+const secrets = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+const unsafe = ["bengt_run_synthetic", "zaga_run_synthetic", "sk-fake", "A".repeat(300), ...secrets,
+  "Bearer opaque", "Authorization: Basic private", "x-api-key=hidden-value"].join("\n");
+
+async function execute(ctx: RunContext, emit: Emit) {
+  const { config, signal } = ctx;
+  const { runId, prompt } = config;
+  const send = (body: EventBody) => emit({ runId, ts: "", seq: 1, ...body });
+  ctx.trace?.({ type: "raw.test", text: unsafe, nested: { apiKey: "unlisted", authorization: "opaque" } });
+  send({ type: "thought", text: unsafe });
+  send({ type: "tool.started", callId: "t", tool: "inspect" });
+  send({ type: "tool.completed", callId: "t", tool: "inspect", durationMs: 42, ok: true });
+  if (prompt === "fail") throw new Error(unsafe);
+  if (prompt === "wait" && !signal.aborted) await once(signal, "abort");
+  send({ type: "text", text: "Result for " + prompt });
+  send({ type: "usage", usage });
+  return { runId, outcome: "completed" as const, durationMs: 42, usage };
+}
+
+async function setup(t: TestContext, local = false, run: HarnessAdapter["run"] = execute) {
+  const directory = await mkdtemp(join(tmpdir(), "plane-test-"));
+  const store = new LocalStore(directory);
+  const blobs = new LocalBlobs(directory);
+  const bengt = secrets[0]!, zaga = randomUUID(), admin = secrets[1]!;
+  const projects = [bengt, zaga].map((key, i): Project => ({
+    slug: i ? "zaga" : "bengt", defaultProfile: i ? "light-mcp" : "studio-heavy",
+    apiKeyHash: hash(key), webhookSecret: secrets[2], mcpUrls: ["https://example.test/mcp"],
+    adapters: { codex: { kind: "codex", run }, "anthropic-managed": { kind: "anthropic-managed", run } },
+  }));
+  const app = createControlServer({ store, blobs, projects, allowLocalWebhooks: local,
+    adminToken: local ? undefined : admin, localInspector: local });
+  app.server.listen(0, "127.0.0.1");
+  await once(app.server, "listening");
+  const addr = app.server.address();
+  assert(addr && typeof addr !== "string");
+  const base = "http://127.0.0.1:" + addr.port;
+  t.after(async () => {
+    await app.close();
+    store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const call = (path: string, key: string = bengt, data?: unknown, headers = {}) => fetch(base + path, {
+    method: data === undefined ? "GET" : "POST", body: JSON.stringify(data),
+    headers: { ...(key ? { authorization: "Bearer " + key } : {}), "content-type": "application/json", ...headers },
+    signal: AbortSignal.timeout(6000),
+  });
+  async function start(input: unknown = spec, key: string = bengt) {
+    const response = await call("/v1/runs", key, input);
+    assert.equal(response.status, 202);
+    const { runId } = await response.json() as { runId: string };
+    return "/v1/runs/" + runId;
+  }
+  async function events(path: string, after = 0, key: string = bengt) {
+    const result = await call(path + "/events", key, undefined, { "Last-Event-ID": String(after) });
+    assert.equal(result.status, 200);
+    return (await result.text()).split("\n").filter(l => l.startsWith("data: "))
+      .map(line => JSON.parse(line.slice(6)) as NormalizedRunEvent);
+  }
+  return { base, call, start, events, store, blobs, projects, directory, bengt, zaga, admin };
+}
+
+test("project auth covers every run path, filters and eval groups, separate admin identity", async t => {
+  const { call, start, events, admin, bengt, zaga } = await setup(t);
+  assert.equal((await call("/healthz", "")).status, 200);
+  const path = await start({ ...spec, prompt: "wait" });
+  for (const key of ["", "invalid", admin]) assert.equal((await call("/v1/runs", key)).status, 401);
+  for (const suffix of ["", "/events", "/trace"]) assert.equal((await call(path + suffix, zaga)).status, 404);
+  for (const action of ["cancel", "messages"]) assert.equal((await call(path + "/" + action, zaga, {})).status, 404);
+  for (const route of ["/ui", "/ui/app.js", "/v1/admin/runs", "/v1/admin/evals/pair"]) {
+    assert.equal((await call(route, bengt)).status, 401);
+    assert.equal((await call(route, admin)).status, 200);
+  }
+  assert.equal((await call("/v1/runs?project=bengt", zaga)).status, 400);
+  assert.deepEqual(await (await call("/v1/evals/pair", zaga)).json(), { evalGroupId: "pair", runs: [] });
+  assert.equal((await call(path + "/cancel", bengt, {})).status, 202);
+  const last = (await events(path)).at(-1);
+  assert(last?.type === "run.completed" && last.outcome === "cancelled");
+  assert.equal((await call(path + "/cancel", bengt, {})).status, 409);
+});
+
+test("strict bodies, filter validation, literal and mapped localhost rejection", async t => {
+  const { call, bengt } = await setup(t);
+  for (const patch of [
+    { model: managed.model }, { harness: "claude-sdk" }, { profile: "other" }, { prompt: " " },
+    { runId: "provided" }, { project: "zaga" }, { evalGroupId: "../" }, { budget: { ...spec.budget, maxUsd: 0.1 } },
+    { webhookUrl: "https://127.1" }, { webhookUrl: "https://[::ffff:7f00:1]/" },
+    { mcpServers: [{ name: "tool", url: "http://127.0.0.1:8787", bearerToken: randomUUID() }] },
+    { budget: { ...spec.budget, maxUsd: 0.5000000001 } },
+  ]) assert.equal((await call("/v1/runs", bengt, { ...spec, ...patch })).status, 400);
+  for (const query of ["limit=0", "limit=-1", "harness=unknown", "status=done", "other=x"]) {
+    assert.equal((await call("/v1/runs?" + query)).status, 400);
+  }
+});
+
+test("live SSE replay resumes without gaps, duplicate events or waiting for terminal runs", async t => {
+  const { call, start, events, bengt } = await setup(t);
+  const path = await start({ ...spec, prompt: "wait" });
+  const stream = await call(path + "/events");
+  assert.match(stream.headers.get("content-type")!, /event-stream/);
+  const reader = stream.body!.getReader();
+  const first = await reader.read();
+  assert.match(new TextDecoder().decode(first.value), /^id: 1\ndata: .*run.started/);
+  await reader.cancel();
+  const live = events(path, 1);
+  assert.equal((await call(path + "/messages", bengt, { text: "no" })).status, 409);
+  await call(path + "/cancel", bengt, {});
+  const tail = await live;
+  const all = await events(path);
+  assert.deepEqual(tail, all.slice(1));
+  assert.deepEqual(all.map(e => e.seq), all.map((_, i) => i + 1));
+  assert.equal(all.at(-1)?.type, "run.completed");
+  assert.deepEqual(await events(path, all.length), []);
+  for (const cursor of ["bad", "-1", "999"]) {
+    assert.equal((await call(path + "/events", bengt, undefined, { "last-event-id": cursor })).status, 400);
+  }
+});
+
+test("multi-turn reuses context, aggregates time, trace and exact cost, stops at equality", async t => {
+  const { call, start, events, bengt, directory } = await setup(t);
+  const path = await start();
+  const first = await events(path);
+  assert.equal((await call(path + "/messages", bengt, { text: "again" })).status, 202);
+  const all = await events(path);
+  assert.deepEqual(all.slice(0, first.length), first);
+  assert.equal(all.filter(e => e.type === "budget.warning").length, 1);
+  assert.equal(all.filter(e => e.type === "budget.exceeded").length, 1);
+  const result = await (await call(path)).json();
+  assert.equal(result.costUsd, "1.000000000");
+  assert.equal(result.status, "budget_exceeded");
+  assert.match(result.finalText, /hello[\s\S]*again/);
+  assert.equal(result.toolCalls, 2);
+  assert.equal((await call(path + "/messages", bengt, { text: "again" })).status, 409);
+  const trace = gunzipSync(await (await call(path + "/trace")).arrayBuffer()).toString();
+  assert.equal(trace.trim().split("\n").length, 2);
+  const persisted = new LocalStore(directory);
+  try { assert.deepEqual(await persisted.events(result.id, 0), all); }
+  finally { persisted.close(); }
+});
+
+test("credentials, images and nested secrets stay out of SQLite, events, traces and failures", async t => {
+  const { call, start, events, store } = await setup(t);
+  const path = await start({ ...spec, metadata: { nested: [{ apiKey: "unlisted", text: unsafe }] },
+    mcpServers: [{ name: "mcp", bearerToken: secrets[3], url: "https://example.test/mcp" }] });
+  const all = await events(path);
+  const failed = await start({ ...spec, prompt: "fail",
+    mcpServers: [{ name: "mcp", bearerToken: secrets[3], url: "https://example.test/mcp" }] });
+  const errors = await events(failed);
+  assert(errors.some(e => e.type === "error"));
+  const trace = gunzipSync(await (await call(path + "/trace")).arrayBuffer()).toString();
+  assert.match(trace, /raw.test/);
+  const data = JSON.stringify([trace, all, errors, await store.list({})]);
+  assert.match(data, /redacted/);
+  for (const value of [...secrets, "bengt_run_", "zaga_run_", "sk-fake", "AAAA", "opaque", "private", "unlisted", "hidden-value"]) {
+    assert(!data.includes(value), value);
+  }
+});
+
+test("admin index, project filters and eval comparison include both harnesses", async t => {
+  const { call, start, events, admin, zaga } = await setup(t);
+  await events(await start());
+  await events(await start(managed));
+  await events(await start(spec, zaga), 0, zaga);
+  const { runs } = await (await call("/v1/evals/pair")).json();
+  assert.deepEqual(runs.map((r: { harness: string }) => r.harness), ["anthropic-managed", "codex"]);
+  assert.equal(runs[0].toolCalls, 1);
+  assert.equal(runs[0].finalText, "Result for hello");
+  assert.equal(runs[1].costUsd, "0.500000000");
+  assert.equal((await (await call("/v1/admin/runs", admin)).json()).runs.length, 3);
+  assert.equal((await (await call("/v1/admin/runs?project=zaga", admin)).json()).runs.length, 1);
+  const filtered = await call("/v1/runs?status=completed&harness=codex&evalGroupId=pair&limit=1");
+  assert.equal((await filtered.json()).runs[0].harness, "codex");
+});
+
+test("loopback inspector rejects foreign origins, project credentials and cross-site POST", async t => {
+  const { call, bengt } = await setup(t, true);
+  assert.equal((await call("/ui", bengt)).status, 401);
+  assert.equal((await call("/ui", "", undefined, { origin: "https://example.test" })).status, 403);
+  assert.equal((await call("/v1/admin/runs/test/cancel", "", {})).status, 403);
+  const page = await call("/ui", "");
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get("content-security-policy")!, /default-src 'none'/);
+  assert.doesNotMatch(await page.text(), /<style|style=|<script>/);
+  assert.doesNotMatch(await (await call("/ui/app.js", "")).text(), /innerHTML|document.write|eval\(/);
+});
+
+test("warning, completion, exceeded and failure reach the configured webhook", async t => {
+  const types: string[] = [];
+  const receiver = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    types.push(JSON.parse(body).type);
+    res.end();
+  });
+  receiver.listen(0, "127.0.0.1");
+  await once(receiver, "listening");
+  t.after(() => { receiver.close(); });
+  const addr = receiver.address();
+  assert(addr && typeof addr !== "string");
+  const webhookUrl = "http://127.0.0.1:" + addr.port;
+  const { start, events } = await setup(t, true);
+  await events(await start({ ...spec, webhookUrl, budget: { ...spec.budget, maxUsd: 0.5 } }));
+  await events(await start({ ...spec, webhookUrl, prompt: "fail" }));
+  await t.waitFor(() => types.length === 4, { timeout: 3000 });
+  assert.deepEqual(types.sort(), ["budget.exceeded", "budget.warning", "run.completed", "run.failed"]);
+});
+
+test("a failed terminal write recovers from the durable sequence and ends SSE", async t => {
+  const { store, start, events, call } = await setup(t);
+  const append = store.append.bind(store);
+  let failed = false;
+  store.append = async (run, event) => {
+    if (!failed && event.type === "run.completed") {
+      failed = true;
+      throw new Error("transient storage failure");
+    }
+    await append(run, event);
+  };
+  const path = await start();
+  const last = (await events(path)).at(-1);
+  assert(last?.type === "run.completed" && last.outcome === "failed");
+  assert.equal((await (await call(path)).json()).status, "failed");
+});
+
+test("cancel during trace commit is rejected once the runner has finished", async t => {
+  const { start, blobs, call, bengt, events } = await setup(t);
+  const block = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  blobs.put = async () => { started.resolve(); await block.promise; };
+  const path = await start();
+  await started.promise;
+  try { assert.equal((await call(path + "/cancel", bengt, {})).status, 409); }
+  finally { block.resolve(); }
+  assert.equal((await events(path)).at(-1)?.type, "run.completed");
+});
+
+test("managed sessions persist private cleanup handles and recover across a process restart", async t => {
+  const f = await setup(t, false, async (ctx, emit) => {
+    await ctx.onVault!("vlt_test");
+    await ctx.onSession!("sesn_test", "vlt_test");
+    return execute(ctx, emit);
+  });
+  const path = await f.start(managed);
+  await f.events(path);
+  const run = await (await f.call(path)).json();
+  assert.equal(run.externalSessionId, "sesn_test");
+  assert(!JSON.stringify(run).includes("vlt_test"));
+  const reopened = new LocalStore(f.directory);
+  const calls: unknown[] = [];
+  f.projects[0]!.adapters["anthropic-managed"]!.closeSession = async (...args) => { calls.push(args); };
+  try {
+    assert.equal((await reopened.handles()).length, 1);
+    await recover({ projects: f.projects, blobs: f.blobs, store: reopened });
+    assert.deepEqual(calls, [["sesn_test", "vlt_test", true]]);
+    assert.deepEqual(await reopened.handles(), []);
+  } finally { reopened.close(); }
+});
+
+test("failed provisioning revokes the stored vault before publishing a failed run", async t => {
+  const f = await setup(t, false, async ctx => {
+    await ctx.onVault!("vlt_partial");
+    throw new Error("session setup failed");
+  });
+  const calls: unknown[] = [];
+  f.projects[0]!.adapters["anthropic-managed"]!.closeSession = async (...args) => { calls.push(args); };
+  const path = await f.start(managed);
+  await f.events(path);
+  assert.deepEqual(calls, [["", "vlt_partial", true]]);
+  assert.deepEqual(await f.store.handles(), []);
+  assert.equal((await (await f.call(path)).json()).status, "failed");
+});
+
+test("HTTP → managed session → follow-up → interrupt keeps one session, one meter and no vault", async t => {
+  const { call, start, events, bengt, projects, store } = await setup(t);
+  const started = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  let turn = 0;
+  const snapshot = { input_tokens: 100, output_tokens: 10 };
+  projects[0]!.adapters["anthropic-managed"] = new AnthropicManagedHarnessAdapter({
+    apiKey: randomUUID(), agentId: "agent_test", environmentId: "env_test", pollMs: 5,
+    fetch: async (target, init) => {
+      const { pathname } = new URL(String(target));
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      const type = body.events?.[0]?.type;
+      calls.push(type ?? init!.method + " " + pathname);
+      if (pathname === "/v1/vaults") return Response.json({ id: "vlt_test" });
+      if (pathname === "/v1/sessions") return Response.json({ id: "sesn_test" });
+      if (pathname === "/v1/sessions/sesn_test") return Response.json({ usage: snapshot });
+      if (type === "user.message") {
+        turn++;
+        return Response.json({ data: [{ id: "m" + turn, type }] });
+      }
+      if (init!.method === "GET") {
+        const data = [
+          { type: "user.message", id: "m1" },
+          { type: "agent.message", id: "a1", content: [{ type: "text", text: "First" }] },
+          { type: "session.status_idle", id: "i1", stop_reason: { type: "end_turn" } },
+        ];
+        if (turn === 2) {
+          started.resolve();
+          return Response.json({ data: [...data, { type: "user.message", id: "m2" },
+            { type: "session.usage", id: "u", usage: { ...snapshot, output_tokens: 20 } }] });
+        }
+        return Response.json({ data });
+      }
+      return Response.json({});
+    },
+  });
+  const path = await start({ ...managed, mcpServers: [
+    { name: "bengt", url: "https://example.test/mcp", bearerToken: randomUUID() },
+  ] });
+  const first = await events(path);
+  assert.equal(first.filter(e => e.type === "text").length, 1);
+  assert.equal((await call(path + "/messages", bengt, { text: "second" })).status, 202);
+  await started.promise;
+  await t.waitFor(async () => (await (await call(path)).json()).usage.outputTokens === 20);
+  assert.equal((await call(path + "/cancel", bengt, {})).status, 202);
+  const next = await events(path, first.length);
+  assert(!next.some(e => e.type === "text"));
+  const summary = next.at(-1);
+  assert(summary?.type === "run.completed" && summary.outcome === "cancelled");
+  assert.equal(summary.usage.costUsdNanos, 800000);
+  assert.equal(calls.filter(c => c === "POST /v1/sessions").length, 1);
+  assert.equal(calls.filter(c => c === "user.message").length, 2);
+  assert.deepEqual(calls.slice(-3), ["user.interrupt", "POST /v1/sessions/sesn_test/archive", "DELETE /v1/vaults/vlt_test"]);
+  assert.deepEqual(await store.handles(), []);
+});

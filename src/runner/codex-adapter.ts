@@ -7,12 +7,7 @@ import type { Emit, HarnessAdapter, RunContext } from "./harness.ts";
 import { startMcpProxy } from "./mcp-proxy.ts";
 import { addUsage, emptyUsage, startMeter } from "./meter.ts";
 import { execute } from "./process.ts";
-
-function sanitize(value: string, secrets: string[]) {
-  for (const secret of secrets) value = value.replaceAll(secret, "[redacted]");
-  return value.replace(/Bearer\s+\S+/gi, "[redacted]")
-    .replace(/[A-Za-z0-9+/_=-]{256,}/g, "[blob]").slice(0, 4096);
-}
+import { mask, redact } from "./redact.ts";
 
 export class CodexHarnessAdapter implements HarnessAdapter {
   readonly kind = "codex";
@@ -29,6 +24,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     }
     const { runId, model, prompt, mcpServers, budget } = parsed.data;
     const secrets = mcpServers.flatMap(s => [s.bearerToken, ...Object.values(s.headers ?? {})]);
+    secrets.push(...ctx.secrets ?? []);
     const start = performance.now();
     const controller = new AbortController();
     const { signal } = controller;
@@ -48,7 +44,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       if (finished) return;
       const clean = Object.fromEntries(Object.entries(body).map(([k, v]) =>
         [k, typeof v === "string" && ["message", "text", "path", "tool", "server", "callId"].includes(k)
-          ? sanitize(v, secrets) : v])) as EventBody;
+          ? mask(v, secrets).slice(0, k === "text" ? undefined : 4096) : v])) as EventBody;
       try {
         emit({ runId, seq: ++seq, ts: new Date().toISOString(), ...clean });
       } catch {
@@ -73,7 +69,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       // A single exec turn may contain many model requests. Only use the
       // aggregate directly when every request necessarily fits the low tier.
       if (total.inputTokens <= 272_000) update(addUsage(model, emptyUsage(), total));
-    });
+    }, ctx.trace ? value => JSON.stringify(redact(value, secrets)).slice(0, 4096) : undefined);
 
     const cancel = () => stop("cancelled");
     const timeout = setTimeout(() => stop("timeout"), budget.timeoutMs);
@@ -122,7 +118,10 @@ export class CodexHarnessAdapter implements HarnessAdapter {
         settings.push('mcp_servers.' + server.name + '={url="' + proxy.url + '",required=true}');
       }
       await writeFile(join(home, "config.toml"), settings.join("\n"), { flag: "wx", mode: 0o600 });
-      await execute(this.executable, [...args, "-"], home, prompt, signal, parse);
+      await execute(this.executable, [...args, "-"], home, prompt, signal, line => {
+        if (ctx.trace) ctx.trace(redact(JSON.parse(line), secrets));
+        parse(line);
+      });
       if (!turn || turn.inputTokens !== usage.inputTokens || turn.outputTokens !== usage.outputTokens ||
           turn.cachedInputTokens !== usage.cachedInputTokens || turn.cacheWriteInputTokens !== usage.cacheWriteInputTokens) {
         throw new Error("Unreconciled usage");

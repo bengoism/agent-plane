@@ -9,7 +9,8 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
     "run:local": "node src/runner/cli.ts",
-    "smoke:codex": "node scripts/smoke-codex-mcp.ts"
+    "smoke:codex": "node scripts/smoke-codex-mcp.ts",
+    "dev": "node src/server/dev.ts"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
