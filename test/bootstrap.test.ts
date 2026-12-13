@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { parseEnv } from "node:util";
 import { PGlite } from "@electric-sql/pglite";
 import { Context, Effect, Layer } from "effect";
-import { bootstrap } from "../scripts/bootstrap.ts";
+import { bootstrap, bootstrapDatabase } from "../scripts/bootstrap.ts";
 import { StorageError } from "../src/errors.ts";
 import { hash } from "../src/server/config.ts";
 import { createFetchHandler } from "../src/server/fetch.ts";
@@ -113,4 +113,19 @@ test("bootstrap isolates SQL metacharacters, rejects symlinks and rolls back uns
   await db.exec("ALTER ROLE plane_backend BYPASSRLS");
   await assert.rejects(run(true), /privileged/);
   assert.equal((await db.query("SELECT * FROM projects")).rows.length, 2);
+});
+
+test("database-only bootstrap repeats without changing existing projects or generating credentials", async t => {
+  const { db, database, out } = await setup(t);
+  const env = { PLANE_BACKEND_PASSWORD: crypto.randomUUID(), ENCRYPTION_KEY: "ab".repeat(32) };
+  const run = () => Effect.runPromise(bootstrapDatabase(database, env));
+  await assert.rejects(Effect.runPromise(bootstrapDatabase(database, {})), /PLANE_BACKEND_PASSWORD/);
+  await run();
+  assert.equal((await db.query("SELECT * FROM projects")).rows.length, 0);
+  await assert.rejects(stat(out), { code: "ENOENT" });
+  await Effect.runPromise(bootstrap(database, { out, password: env.PLANE_BACKEND_PASSWORD,
+    encryptionKey: env.ENCRYPTION_KEY, projects: ["alpha:light-mcp"] }));
+  const before = (await db.query("SELECT * FROM projects")).rows;
+  assert((await run()).every(line => line.startsWith("applied ")));
+  assert.deepEqual((await db.query("SELECT * FROM projects")).rows, before);
 });

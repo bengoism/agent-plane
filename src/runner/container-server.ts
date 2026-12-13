@@ -32,8 +32,11 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
   if (!secret) throw new Error("Missing runner credential");
   const expected = digest("Bearer " + secret);
   const runtime = ManagedRuntime.make(Layer.empty);
-  const active = new Map<string, Fiber.Fiber<void>>();
-  const receiving = new Set<Set<string>>();
+  const active = new Map<string, { turn: string; fiber: Fiber.Fiber<void> }>();
+  const receiving = new Set<{ turn: string; cancelled: Set<string> }>();
+  // Separate HTTP connections can deliver a cancel before the launch headers.
+  // Remember only recently cancelled, unique turns. Legacy instances are single-use.
+  const early = new Set<string>();
   const stop = (fiber: Fiber.Fiber<void>) => runtime.runPromise(Fiber.interrupt(fiber));
   let closing = false;
   const server = createServer(async (req, res) => {
@@ -57,22 +60,31 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
       const ok = await runtime.runPromise(Effect.isSuccess(read.pipe(Effect.flatMap(value => relay(value)))));
       return res.writeHead(ok ? 204 : 502).end();
     }
+    // Dedicated per-turn instances also accept the original headerless protocol.
+    const turn = req.headers["x-runner-turn"] ?? "";
+    if (typeof turn !== "string" || (turn && !/^[\w-]{1,80}$/.test(turn))) return res.writeHead(400).end();
     const id = req.url?.match(/^\/internal\/runs\/([\w-]+)\/cancel$/)?.[1];
     if (id) {
-      for (const cancelled of receiving) cancelled.add(id);
-      const fiber = active.get(id);
-      if (fiber) await stop(fiber);
+      for (const pending of receiving) if (pending.turn === turn) pending.cancelled.add(id);
+      const running = active.get(id);
+      if (running?.turn === turn) await stop(running.fiber);
+      else if (turn) {
+        early.add(turn + ":" + id);
+        if (early.size > 4096) early.delete(early.values().next().value!);
+      }
       return res.writeHead(204).end();
     }
     if (req.url !== "/internal/runs") return res.writeHead(404).end();
-    const cancelled = new Set<string>();
-    receiving.add(cancelled);
+    const pending = { turn, cancelled: new Set<string>() };
+    receiving.add(pending);
     const input = await runtime.runPromiseExit(read.pipe(Effect.flatMap(value => decode(RunContract, value))));
-    receiving.delete(cancelled);
+    receiving.delete(pending);
     if (input._tag === "Failure" || input.value.harness === "anthropic-managed") return res.writeHead(400).end();
     const config = input.value;
     const { runId } = config;
-    if (cancelled.has(runId) || active.has(runId) || closing || res.destroyed) return res.writeHead(409).end();
+    if (early.has(turn + ":" + runId) || pending.cancelled.has(runId) || active.has(runId) || closing || res.destroyed) {
+      return res.writeHead(409).end();
+    }
     const layer = adapters[input.value.harness];
     const apiKey = req.headers["x-provider-api-key"];
     if (Array.isArray(apiKey)) return res.writeHead(400).end();
@@ -88,7 +100,7 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
     const fiber = runtime.runFork(runHarness({ config, secrets, apiKey,
       trace: raw => write({ trace: redact(raw, secrets) }),
     }, write).pipe(Effect.provide(layer), Effect.asVoid, Effect.catchCause(() => Effect.void)));
-    active.set(runId, fiber);
+    active.set(runId, { turn, fiber });
     res.once("close", () => { if (!res.writableFinished) runtime.runFork(Fiber.interrupt(fiber)); });
     await runtime.runPromise(Fiber.await(fiber));
     active.delete(runId);
@@ -96,7 +108,7 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
   });
   const shutdown = Effect.gen(function*() {
     closing = true;
-    yield* Effect.forEach([...active.values()], Fiber.interrupt, { concurrency: "unbounded" });
+    yield* Effect.forEach([...active.values()], ({ fiber }) => Fiber.interrupt(fiber), { concurrency: "unbounded" });
     yield* Effect.callback<void>(resume => {
       server.close(() => resume(Effect.void));
       server.closeAllConnections();

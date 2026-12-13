@@ -2,8 +2,8 @@
 
 ## Report a vulnerability
 
-Please report issues privately through [GitHub Security Advisories](https://github.com/bengoism/agent-plane/security/advisories)
-using **Report a vulnerability** when available. If that option is missing,
+Please use GitHub’s [private reporting instructions](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/report-privately)
+when **Report a vulnerability** is available. If that option is missing,
 contact a repository maintainer privately to arrange a secure channel.
 Keep details out of public issues and pull requests.
 

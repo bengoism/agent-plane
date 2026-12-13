@@ -1,0 +1,121 @@
+# Self-host with Docker Compose
+
+Run one Node control plane, PostgreSQL 17 and a private `light-mcp` runner
+on a single host. The Inspector, API, project credentials, budgets and webhooks
+use the [shared router](architecture.md#effect-v4-layers). No Cloudflare
+account or provider key is needed to explore the UI.
+
+## Start in three steps
+
+Use a fresh checkout with Docker Engine, Docker Compose v2 or later and
+OpenSSL. Run the commands from the repository root.
+
+1. **Create a private configuration file** for a new installation.
+
+   ```sh
+   umask 077
+   cp .env.example .env
+   ```
+
+2. **Generate five independent secrets.** Run the following once on the new
+   template. It fills the empty fields without printing the values. Keep a
+   secure copy, especially of `ENCRYPTION_KEY`. Reuse it across restarts.
+
+   ```sh
+   (
+     set -e
+     umask 077
+     while IFS= read -r line; do
+       case "$line" in
+         POSTGRES_PASSWORD=|PLANE_BACKEND_PASSWORD=|ADMIN_TOKEN=|RUNNER_SECRET=|ENCRYPTION_KEY=)
+           value=$(openssl rand -hex 32)
+           printf '%s%s\n' "$line" "$value" ;;
+         *) printf '%s\n' "$line" ;;
+       esac
+     done < .env > .env.new
+     mv .env.new .env
+   )
+   ```
+
+   Alternatively, fill each blank with a fresh `openssl rand -hex 32`.
+   Use hex for the database passwords so they fit directly into URLs.
+   Keep the file private and check for exported variables that could
+   override it. Never share expanded Compose configuration or container
+   inspection output.
+
+3. **Start the stack** and wait for healthy services.
+
+   ```sh
+   docker compose up -d
+   docker compose ps -a
+   ```
+
+   The first build can take several minutes. Expect `bootstrap` to exit
+   with code 0. Open [Run Inspector](http://127.0.0.1:8787/ui) with username
+   `admin` and the `ADMIN_TOKEN` password from your secret store or `.env`.
+   Only the control plane publishes a port, on host loopback. Change `PORT`
+   in `.env` to select a different host port.
+
+Choose **Projects → New project** and select `light-mcp`. Save the project
+key and webhook secret when shown. Add per-project provider keys for billable
+runs or set optional `CODEX_API_KEY` and `ANTHROPIC_API_KEY` defaults in
+`.env` and run `docker compose up -d` again. See the [run API](architecture.md#run-api).
+
+## Optional heavy runner
+
+Uncomment `RUNNER_HEAVY_URL=http://runner-heavy:8080` in `.env`, then run
+
+```sh
+docker compose --profile heavy up -d
+docker compose --profile heavy ps
+```
+
+Wait for `runner-heavy` to become healthy before starting a `studio-heavy`
+project. Include the profile on future starts and upgrades. Without that URL,
+Codex and Claude SDK requests for this profile return HTTP 400 before a run
+is created. Managed Agents use the hosted API directly.
+
+## Operations and trust boundaries
+
+- **Use a trusted host and trusted workloads.** Compose containers share
+  the host's Linux kernel. Turns reuse a runner process and OS identity,
+  with a fresh temporary home and a separate cancellation ID per turn.
+  For mutually untrusted tenants, use a fresh microVM per turn, for example
+  with Cloudflare Containers, Fly Machines on Firecracker or Kata Containers.
+- **Limit access.** Keep Docker access private. PostgreSQL uses a separate
+  internal network. Runner ports stay unpublished, with outbound network
+  access for providers and MCP. Compose does not enforce the Cloudflare
+  light runner's outbound allowlist. Restrict egress at the host or network
+  boundary, including access to internal services and metadata endpoints.
+  Only configure trusted MCP servers. See the [security model](../SECURITY.md).
+- **Terminate TLS** at a trusted reverse proxy on the same host. Set
+  `PUBLIC_ORIGIN` to its exact HTTPS origin, for example
+  `https://plane.example.org`, then recreate the control plane with
+  `docker compose up -d`. Forward the original Host, Origin and Authorization
+  headers, disable response buffering for SSE and limit access to admin
+  routes. The control plane checks browser origins against that fixed value.
+- **Keep one control plane per database.** The one-shot bootstrap runs
+  locked migrations and configures the restricted `plane_backend` login.
+  The migration password stays out of the running control plane. Repeated
+  starts preserve projects and credentials. Use `docker compose down` for
+  graceful shutdown and `docker compose up -d --build` after code updates.
+  Follow-up sessions end at restart. Adding `-v` to `down` deletes data.
+- **Back up all three parts together.** Stop new runs, let active turns
+  finish and stop the control plane. Take a PostgreSQL backup (including
+  roles), snapshot the `traces` volume, and keep the original 32-byte
+  `ENCRYPTION_KEY` in a separate secret store. Encrypt backups and test
+  restoring them on an isolated host. Restore the matching key before
+  starting the application. Changing the key in `.env` cannot re-encrypt
+  existing project secrets.
+
+## Running the Node entry point separately
+
+After [database bootstrap](deploy.md#1-bootstrap-an-empty-dedicated-postgresql-database),
+use Node 22.18+ and `npm ci`. Export `DATABASE_URL` with the `plane_backend`
+login, `ADMIN_TOKEN`, `RUNNER_SECRET`, `ENCRYPTION_KEY` and `RUNNER_LIGHT_URL`.
+Use private HTTP(S) origins without paths or credentials for the runners.
+Set `RUNNER_HEAVY_URL` only when available. Start with `npm start`.
+The defaults are `HOST=0.0.0.0`, `PORT=8787` and `TRACES_DIR=/data/traces`.
+Outside Compose, set `HOST=127.0.0.1` for local access and choose an absolute,
+private, writable trace directory. Send SIGTERM or SIGINT to the Node process
+to drain the coordinator before storage closes.

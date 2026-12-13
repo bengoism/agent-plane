@@ -350,6 +350,9 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
       return yield* new MonthlyBudgetExceededError();
     }
     yield* validateInput(input, project, options.allowLocalWebhooks);
+    if (harness !== "anthropic-managed" && options.containerProfiles && !options.containerProfiles.includes(project.defaultProfile)) {
+      return yield* new ValidationError({ message: "Unconfigured container profile" });
+    }
     const ready = yield* prepare(project, token, input);
     const { secrets } = ready;
     if (evalGroupId && mask(evalGroupId, secrets) !== evalGroupId) {

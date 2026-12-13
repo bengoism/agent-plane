@@ -279,51 +279,36 @@ Local `npm run dev` runs the adapters directly on the host.
 
 ## Self-hosting outside Cloudflare
 
-The two Cloudflare adapter paths account for 363 lines (9.3%) out of 3,893
-tracked source lines, including UI assets, declarations, comments and blanks.
-The other 3,530 lines (90.7%) include the shared control plane, Node adapters
-and UI. This measures file boundaries. It does not measure porting effort.
+Follow the [Docker Compose guide](self-host.md) for a single-host setup.
 
-```sh
-git ls-files -z src | xargs -0 wc -l
-git ls-files -z src/worker src/storage/r2-store.ts | xargs -0 wc -l
+```text
+127.0.0.1:8787 → Node HTTP → shared Fetch router
+  ├─ PgStoreLayer → PostgreSQL with row-level security
+  ├─ DiskBlobStoreLayer → traces volume
+  ├─ NodeWebhooks → validated HTTPS address
+  ├─ Anthropic Managed Agents API
+  └─ HttpContainerHarnessLayer → runner-light or runner-heavy
 ```
 
-Node with SQLite and the Cloudflare deployment are included. For Docker,
-Fly Machines, Hetzner or AWS, supply the following wiring in a Node entry point.
+The [Node entry point](../src/server/self-host.ts) runs one coordinator per
+database. [Bootstrap](../scripts/bootstrap.ts) uses the migration owner and
+leaves application traffic to `plane_backend`. Only the control plane mounts
+the [disk trace store](../src/storage/disk-store.ts). For private object storage,
+implement the [Bucket interface](../src/storage/r2-store.ts) against S3 or MinIO
+and substitute `R2BlobStoreLayer(bucket)` for the disk layer.
 
-1. **Replace the Worker and Durable Object.** Start from [dev.ts](../src/server/dev.ts).
-   Pass options and a storage layer to `createControlServer` in
-   [http.ts](../src/server/http.ts). This supplies UI assets and `NodeWebhooks`.
-   Use one long-lived process, set `adminToken` and `encryptionKey`, and call
-   `app.close()` on shutdown. For HTTPS behind a trusted reverse proxy, adapt
-   the Node request URL to the public origin before the router checks browser
-   origins. The stock wrapper constructs an HTTP URL. Keep SSE unbuffered.
-2. **Replace Hyperdrive.** Bootstrap a dedicated PostgreSQL database with
-   [step 1](deploy.md#1-bootstrap-an-empty-dedicated-postgresql-database).
-   Pass a TLS connection string for `plane_backend` directly to `PgStoreLayer`,
-   or inject its `Transaction` function backed by a pool. Keep role selection
-   and project binding in the same transaction. No Supabase APIs are required.
-3. **Replace R2.** Implement the [Bucket interface](../src/storage/r2-store.ts)
-   against a private S3 or MinIO bucket. Map missing objects to `null`, expose
-   `arrayBuffer()` on reads, preserve gzip bytes and content type on writes
-   and implement delete. Supply it with
-   `Layer.merge(PgStoreLayer(url), R2BlobStoreLayer(bucket))` to retain key
-   validation, redaction and gzip consolidation.
-4. **Replace Container bindings.** Build from the repository root with
-   `docker build -f containers/light-mcp/Dockerfile -t plane-light .` and
-   repeat for `studio-heavy` with a distinct tag. Implement the
-   [getByName and fetch bindings](../src/worker/container-harness.ts) for
-   both profiles, routing each name to a fresh private instance. Set
-   `RUNNER_SECRET`, wait for readiness and forward requests over a protected
-   network to HTTP port 8080. Preserve the bearer header, `x-provider-api-key`,
-   JSON body, streaming NDJSON and cancellation route. Drain the stream
-   before destroying the instance. Reap abandoned instances on failure.
-5. **Recreate egress policy.** Restrict light runners to the selected provider
-   and MCP origins with your own network controls. Override the light image's
-   Cloudflare-specific `NODE_EXTRA_CA_CERTS` path with a valid CA bundle.
-   Check cancellation, trace redaction, tenant isolation, egress and signed
-   webhook delivery in staging.
+The [shared HTTP adapter](../src/runner/http-container-harness.ts) uses the
+same bearer-authenticated POST, provider key header, NDJSON frames, deadline
+and cancel path in both deployments. Compose keeps the runners alive and
+pairs each launch and cancellation with a fresh `x-runner-turn` header.
+Follow-ups reuse the run ID. A delayed cancellation can only interrupt
+the matching turn. The [Worker transport](../src/worker/container-harness.ts)
+instead selects a dedicated instance per turn.
+
+For mutually untrusted workloads, supply a transport that provisions a fresh
+isolated instance, checks readiness, drains the response before destroying
+it and reaps abandoned instances. Enforce egress restrictions for provider
+and MCP origins outside the process.
 
 ## Standalone Node runner
 

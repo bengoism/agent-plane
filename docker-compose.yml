@@ -1,0 +1,100 @@
+x-control-build: &control-build
+  context: .
+  dockerfile: containers/control-plane/Dockerfile
+
+x-runner: &runner
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 30s
+  networks: [runners]
+  healthcheck:
+    test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1))"]
+    interval: 10s
+    timeout: 3s
+    retries: 5
+    start_period: 10s
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    networks: [database]
+    environment:
+      POSTGRES_DB: agent_plane
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "agent_plane"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  bootstrap:
+    build: *control-build
+    networks: [database]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["node", "scripts/bootstrap.ts", "--database-only"]
+    healthcheck:
+      disable: true
+    environment:
+      DATABASE_MIGRATOR_URL: postgres://postgres:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/agent_plane
+      PLANE_BACKEND_PASSWORD: ${PLANE_BACKEND_PASSWORD:?set in .env}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set in .env}
+
+  control-plane:
+    build: *control-build
+    restart: unless-stopped
+    stop_grace_period: 1m
+    networks: [database, runners]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
+      runner-light:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${PORT:-8787}:8787"
+    volumes:
+      - traces:/data/traces
+    environment:
+      DATABASE_URL: postgres://plane_backend:${PLANE_BACKEND_PASSWORD:?set in .env}@postgres:5432/agent_plane
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?set in .env}
+      RUNNER_SECRET: ${RUNNER_SECRET:?set in .env}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set in .env}
+      RUNNER_LIGHT_URL: http://runner-light:8080
+      RUNNER_HEAVY_URL: ${RUNNER_HEAVY_URL:-}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
+      CODEX_API_KEY: ${CODEX_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+
+  runner-light:
+    <<: *runner
+    build:
+      context: .
+      dockerfile: containers/light-mcp/Dockerfile
+    environment:
+      RUNNER_SECRET: ${RUNNER_SECRET:?set in .env}
+      NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
+
+  runner-heavy:
+    <<: *runner
+    profiles: ["heavy"]
+    build:
+      context: .
+      dockerfile: containers/studio-heavy/Dockerfile
+    environment:
+      RUNNER_SECRET: ${RUNNER_SECRET:?set in .env}
+
+networks:
+  database:
+    internal: true
+  # Private service ports with outbound access to providers and MCP servers.
+  runners: {}
+
+volumes:
+  pgdata:
+  traces:

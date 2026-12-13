@@ -5,7 +5,7 @@ export class ForbiddenError extends Data.TaggedError("ForbiddenError") {}
 export class NotFoundError extends Data.TaggedError("NotFoundError") {}
 export class ValidationError extends Data.TaggedError("ValidationError")<{
   message: "Invalid request" | "Invalid JSON" | "Invalid filter" | "Invalid event cursor"
-    | "Invalid eval group" | "Unconfigured MCP URL" | "Webhook signing unavailable";
+    | "Unconfigured container profile" | "Invalid eval group" | "Unconfigured MCP URL" | "Webhook signing unavailable";
 }> {}
 export class ContentTypeError extends Data.TaggedError("ContentTypeError") {}
 export class PayloadTooLargeError extends Data.TaggedError("PayloadTooLargeError") {}
