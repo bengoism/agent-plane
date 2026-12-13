@@ -1,23 +1,29 @@
 import { randomUUID } from "node:crypto";
 import { gzipSync } from "node:zlib";
-import type { EventBody, NormalizedRunEvent, Outcome, RunConfig, Usage } from "../contracts/index.ts";
+import { Cause, Context, Deferred, Effect, Exit, Fiber, FiberSet, Layer, Option, Queue } from "effect";
+import { decode, type EventBody, type NormalizedRunEvent, type Outcome, type RunConfig,
+  type RunSummary, type Usage } from "../contracts/index.ts";
+import { BudgetExceededError, ConflictError, HarnessError, RunTimeoutError, StorageError,
+  UnavailableError, ValidationError } from "../errors.ts";
 import { emptyUsage } from "../runner/meter.ts";
 import { mask, redact } from "../runner/redact.ts";
-import type { HarnessAdapter } from "../runner/harness.ts";
-import type { Run } from "../storage/index.ts";
-import { ApiError, create, validateInput, type Options, type Project } from "./config.ts";
-import { deliver, destination, type Notification } from "./webhooks.ts";
+import { Harness, runHarness, type HarnessLayer, type RunError } from "../runner/harness.ts";
+import { ControlPlaneStore, TraceBlobStore, type CleanupHandle, type Run } from "../storage/index.ts";
+import { create, validateInput, type Options, type Project } from "./config.ts";
+import { WebhookDispatcher, type Notification } from "./webhooks.ts";
 
 interface Job {
   run: Run;
   config: RunConfig;
-  adapter: HarnessAdapter;
+  adapter: HarnessLayer;
   secrets: string[];
   vault?: string;
   hook?: (event: Notification) => void;
-  active?: AbortController;
+  busy: boolean;
+  cancelled?: boolean;
   finalizing?: boolean;
-  expiry?: NodeJS.Timeout;
+  worker?: Fiber.Fiber<RunSummary, RunError>;
+  expiry?: Fiber.Fiber<void>;
   trace: string[];
 }
 
@@ -36,138 +42,81 @@ function sanitize(event: EventBody, secrets: string[]) {
     [k, fields.includes(k) && typeof v === "string" ? mask(v, secrets) : v])) as EventBody;
 }
 
-async function interrupted(options: Options, id: string) {
-  const run = await options.store.get(id);
+const interrupted = Effect.fnUntraced(function*(store: ControlPlaneStore, id: string) {
+  const run = yield* store.get(id);
   if (!run || run.status !== "running") return;
   run.status = "failed";
   run.errorMessage = "Run interrupted";
   run.completedAt = new Date().toISOString();
-  await options.store.append(run, { type: "run.completed", seq: ++run.lastSeq, ts: run.completedAt,
+  yield* store.append(run, { type: "run.completed", seq: ++run.lastSeq, ts: run.completedAt,
     runId: run.id, usage: run.usage, outcome: "failed", durationMs: run.durationMs });
+});
+
+function cleanup(store: ControlPlaneStore, adapter: HarnessLayer | undefined, handle: CleanupHandle, interrupt: boolean) {
+  const { runId, session, vault } = handle;
+  const close = Effect.gen(function*() {
+    const harness = yield* Harness;
+    if (!harness.closeSession) return yield* new HarnessError();
+    yield* harness.closeSession(session, vault, interrupt);
+    yield* store.removeHandle(runId);
+  });
+  return (adapter ? Effect.provide(close, adapter) : Effect.fail(new HarnessError())).pipe(
+    Effect.catchCause(() => Effect.logWarning("Managed cleanup pending for run", runId)));
 }
 
-// The local server owns this store exclusively. Restore cleanup work, never
-// replay prompts or attempt to resume a turn with missing in-memory secrets.
-export async function recover(options: Options) {
-  for (const handle of await options.store.handles()) {
-    const run = await options.store.get(handle.runId);
+// Restore cleanup work, never replay prompts or resume with missing secrets.
+export const recover = Effect.fnUntraced(function*(projects: Project[]) {
+  const store = yield* ControlPlaneStore;
+  for (const handle of yield* store.handles()) {
+    const run = yield* store.get(handle.runId);
     if (!run) continue;
-    const adapter = options.projects.find(p => p.slug === run.project)?.adapters[run.harness];
-    try {
-      if (!adapter?.closeSession) throw new Error("Missing adapter");
-      await adapter.closeSession(handle.session, handle.vault, true);
-      await options.store.removeHandle(run.id);
-    } catch { console.warn("Managed cleanup pending for run", run.id); }
+    const adapter = projects.find(p => p.slug === run.project)?.adapters[run.harness];
+    yield* cleanup(store, adapter, handle, true);
   }
-  for (const run of await options.store.list({ status: "running" })) await interrupted(options, run.id);
-}
+  for (const run of yield* store.list({ status: "running" })) yield* interrupted(store, run.id);
+});
 
-export class ControlPlane {
-  private options: Options;
-  private jobs = new Map<string, Job>();
-  private pending = new Set<Promise<unknown>>();
-  private closed = false;
-  constructor(options: Options) { this.options = options; }
+const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
+  const store = yield* ControlPlaneStore;
+  const blobs = yield* TraceBlobStore;
+  const webhooks = yield* WebhookDispatcher;
+  const jobs = new Map<string, Job>();
+  const pending = yield* FiberSet.make<void, never>();
+  const spawn = yield* FiberSet.runtime(pending)();
+  const timers = yield* FiberSet.make<void, never>();
+  let closed = false;
 
-  private track(task: Promise<unknown>) {
-    this.pending.add(task);
-    task.catch(() => console.warn("Background task failed")).finally(() => this.pending.delete(task));
-  }
-
-  async start(project: Project, token: string, body: unknown) {
-    const input = create.parse(body);
-    const { harness, model, mcpServers, budget, prompt, evalGroupId } = input;
-    const adapter = project.adapters[harness];
-    if (!adapter) throw new ApiError(503, "Harness unavailable");
-    const secrets = [token, this.options.adminToken, project.webhookSecret,
-      ...mcpServers.flatMap(s => [s.bearerToken, ...Object.values(s.headers ?? {})])].filter((s): s is string => !!s);
-    validateInput(input, project, secrets);
-    const url = input.webhookUrl ?? project.webhookUrl;
-    let hook: Job["hook"];
-    if (url) {
-      const secret = project.webhookSecret;
-      if (!secret) throw new ApiError(400, "Webhook signing unavailable");
-      const target = await destination(url, this.options.allowLocalWebhooks)
-        .catch(() => { throw new ApiError(400, "Invalid webhook destination"); });
-      hook = event => this.track(deliver(target, secret, event).then(ok => {
-        if (!ok) console.warn("Webhook delivery exhausted");
-      }));
-    }
-    const now = new Date().toISOString();
-    const id = randomUUID();
-    const profile = input.profile ?? project.defaultProfile;
-    const run: Run = {
-      id, project: project.slug, status: "running", model, harness, profile, evalGroupId,
-      metadata: redact(input.metadata, secrets) as Run["metadata"], usage: emptyUsage(),
-      maxUsdNanos: Math.round(budget.maxUsd * 1e9), traceBlobKey: project.slug + "/" + id + "/raw.ndjson.gz",
-      startedAt: now, createdAt: now, durationMs: 0, lastSeq: 0, toolCalls: 0,
-    };
-    const config = { runId: id, harness, model, containerProfile: profile, budget, prompt, mcpServers };
-    const job = { run, config, adapter, secrets, hook, trace: [] };
-    if (this.closed) throw new ApiError(503, "Shutting down");
-    await this.options.store.create(run);
-    this.jobs.set(id, job);
-    this.launch(job);
-    return id;
+  function release(job: Job, interrupt: boolean) {
+    const { run, adapter, vault } = job;
+    if (!run.externalSessionId && !vault) return Effect.void;
+    return cleanup(store, adapter, { runId: run.id, session: run.externalSessionId ?? "", vault }, interrupt);
   }
 
-  message(id: string, text: string) {
-    const job = this.jobs.get(id);
-    if (!job || job.active || job.run.status !== "completed" || this.closed) {
-      throw new ApiError(409, "No resumable session");
-    }
-    clearTimeout(job.expiry);
-    const { run, config } = job;
-    config.prompt = run.harness === "codex"
-      ? config.prompt + "\n\nAssistant:\n" + (run.finalText ?? "") + "\n\nUser:\n" + text : text;
-    run.status = "running";
-    run.startedAt = new Date().toISOString();
-    delete run.completedAt;
-    delete run.finalText;
-    this.launch(job);
-  }
-
-  cancel(id: string) {
-    const job = this.jobs.get(id);
-    if (!job?.active || job.finalizing) throw new ApiError(409, "Run is not active");
-    job.active.abort();
-  }
-
-  private launch(job: Job) {
-    const controller = new AbortController();
-    job.active = controller;
-    job.finalizing = false;
-    if (this.closed) controller.abort();
-    this.track(this.execute(job, controller).catch(async () => {
-      controller.abort();
-      try { await interrupted(this.options, job.run.id); }
-      finally { await this.expire(job, true); }
-      console.warn("Run persistence failed");
-    }));
-  }
-
-  private async execute(job: Job, controller: AbortController) {
+  const execute = Effect.fnUntraced(function*(job: Job) {
     const { run, config, secrets, adapter, hook } = job;
-    const { store, blobs } = this.options;
     const { id: runId, harness, model, maxUsdNanos } = run;
     const { maxUsd, softWarnUsd } = config.budget;
     const start = performance.now();
     const first = run.lastSeq === 0;
     const base = run.usage;
     let warned = base.costUsdNanos / 1e9 >= softWarnUsd;
-    let exceeded = false;
-    let writes = Promise.resolve();
-    let writeFailed = false;
+    const halt = yield* Deferred.make<never, BudgetExceededError | StorageError>();
     const notify = (type: Notification["type"]) =>
       hook?.({ type, runId, status: run.status, costUsdNanos: run.usage.costUsdNanos });
 
-    // Adapters emit synchronously. Serialize immutable snapshots for async stores.
+    // A single writer drains immutable snapshots, including late TERM usage.
+    const writes = yield* Queue.unbounded<{ snapshot: Run; event: NormalizedRunEvent } | null>();
+    const writer = yield* Effect.forkChild(Effect.gen(function*() {
+      while (true) {
+        const next = yield* Queue.take(writes);
+        if (!next) return;
+        yield* store.append(next.snapshot, next.event);
+      }
+    }).pipe(Effect.onError(() => Deferred.fail(halt, new StorageError()))));
+
     function append(body: EventBody) {
       const event = { ...body, runId, ts: new Date().toISOString(), seq: ++run.lastSeq };
-      const snapshot = { ...run };
-      writes = writes.then(() => {
-        if (!writeFailed) return store.append(snapshot, event);
-      }).catch(() => { writeFailed = true; controller.abort(); });
+      Queue.offerUnsafe(writes, { snapshot: { ...run }, event });
     }
 
     function update(usage: Usage) {
@@ -184,15 +133,14 @@ export class ControlPlane {
         notify("budget.warning");
       }
       if (costUsdNanos >= maxUsdNanos) {
-        exceeded = true;
-        controller.abort();
+        Deferred.doneUnsafe(halt, Effect.fail(new BudgetExceededError()));
       }
     }
 
     function observe(event: NormalizedRunEvent) {
       switch (event.type) {
         case "usage": return update(event.usage);
-        case "budget.exceeded": exceeded = true; return;
+        case "budget.exceeded": Deferred.doneUnsafe(halt, Effect.fail(new BudgetExceededError())); return;
         case "budget.warning":
         case "run.started":
         case "run.completed": return;
@@ -203,50 +151,55 @@ export class ControlPlane {
       append(sanitize(event, secrets));
     }
 
-    append({ type: "run.started", harness, model });
-    await writes;
-    if (writeFailed) throw new Error("Store unavailable");
-    let outcome: Outcome = "failed";
-    const timeout = setTimeout(() => controller.abort("timeout"), config.budget.timeoutMs);
-    try {
-      const prior = harness === "codex" ? base.costUsdNanos : 0;
-      const summary = await adapter.run({
-        config: { ...config, budget: {
-          ...config.budget, maxUsd: (maxUsdNanos - prior) / 1e9,
-          softWarnUsd: Math.max(1, Math.round(softWarnUsd * 1e9) - prior) / 1e9,
-        } },
-        secrets, signal: controller.signal,
-        session: run.externalSessionId ? { id: run.externalSessionId, vault: job.vault, usage: base } : undefined,
-        async onVault(vault) {
-          await store.saveHandle({ runId, session: "", vault });
-          job.vault = vault;
-        },
-        async onSession(id, vault) {
-          await store.saveHandle({ runId, session: id, vault });
-          run.externalSessionId = id;
-          job.vault = vault;
-        },
-        trace(raw) { job.trace.push(JSON.stringify(redact(raw, secrets)) + "\n"); },
-      }, observe);
-      update(summary.usage);
-      outcome = summary.outcome;
-    } catch {
-      run.errorMessage = "Harness failed";
-    } finally {
-      clearTimeout(timeout);
-    }
+    yield* store.append(run, { type: "run.started", harness, model, runId, seq: ++run.lastSeq, ts: run.startedAt });
+    const prior = harness === "codex" ? base.costUsdNanos : 0;
+    const turn = runHarness({
+      config: { ...config, budget: {
+        ...config.budget, maxUsd: (maxUsdNanos - prior) / 1e9,
+        softWarnUsd: Math.max(1, Math.round(softWarnUsd * 1e9) - prior) / 1e9,
+      } },
+      secrets,
+      session: run.externalSessionId ? { id: run.externalSessionId, vault: job.vault, usage: base } : undefined,
+      onVault: vault => store.saveHandle({ runId, session: "", vault }).pipe(
+        Effect.tap(() => Effect.sync(() => { job.vault = vault; }))),
+      onSession: (id, vault) => store.saveHandle({ runId, session: id, vault }).pipe(
+        Effect.tap(() => Effect.sync(() => { run.externalSessionId = id; job.vault = vault; }))),
+      trace(raw) { job.trace.push(JSON.stringify(redact(raw, secrets)) + "\n"); },
+    }, observe).pipe(
+      Effect.provide(adapter),
+      Effect.timeout(config.budget.timeoutMs),
+      Effect.catchTag("TimeoutError", () => Effect.fail(new RunTimeoutError())),
+      Effect.raceFirst(Deferred.await(halt)),
+    );
+
+    // Only the harness is interruptible by cancel. Its parent owns persistence.
+    job.worker = yield* Effect.forkChild(job.cancelled || closed ? Effect.interrupt : turn);
+    const exit = yield* Fiber.await(job.worker);
     job.finalizing = true;
-    if (controller.signal.aborted) outcome = controller.signal.reason === "timeout" ? "timeout" : "cancelled";
-    if (exceeded) outcome = "budget.exceeded";
+    delete job.worker;
+    let outcome: Outcome;
+    if (Exit.isSuccess(exit)) {
+      update(exit.value.usage);
+      outcome = exit.value.outcome;
+    } else {
+      const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+      if (error?._tag === "RunTimeoutError") outcome = "timeout";
+      else if (error?._tag === "BudgetExceededError") outcome = "budget.exceeded";
+      else if (error?._tag === "RunCancelledError" || Cause.hasInterrupts(exit.cause)) outcome = "cancelled";
+      else { outcome = "failed"; run.errorMessage = "Harness failed"; }
+    }
+    if (job.cancelled) outcome = "cancelled";
+    if (run.usage.costUsdNanos >= maxUsdNanos) outcome = "budget.exceeded";
     run.durationMs += Math.round(performance.now() - start);
     const managedClosed = !!(job.vault || run.externalSessionId) && outcome !== "completed";
-    if (managedClosed) await this.cleanup(job, true);
-    try {
-      const previous = first ? undefined : await blobs.get(run.traceBlobKey);
+    if (managedClosed) yield* release(job, true);
+    const saved = yield* Effect.isSuccess(Effect.gen(function*() {
+      const previous = first ? undefined : yield* blobs.get(run.traceBlobKey);
       const current = gzipSync(job.trace.join(""));
-      await blobs.put(run.traceBlobKey, previous ? Buffer.concat([previous, current]) : current);
+      yield* blobs.put(run.traceBlobKey, previous ? Buffer.concat([previous, current]) : current);
       job.trace = [];
-    } catch {
+    }));
+    if (!saved) {
       outcome = "failed";
       run.errorMessage = "Trace storage failed";
     }
@@ -261,50 +214,122 @@ export class ControlPlane {
     }
     run.status = status;
     append({ type: "run.completed", runId, outcome, durationMs: run.durationMs, usage: run.usage });
-    await writes;
-    if (writeFailed) throw new Error("Store unavailable");
-    delete job.active;
+    Queue.offerUnsafe(writes, null);
+    yield* Fiber.join(writer);
+    job.busy = false;
     if (run.status === "budget_exceeded") notify("budget.exceeded");
     notify(run.status === "failed" ? "run.failed" : "run.completed");
-    if (run.status === "completed" && !this.closed) {
-      job.expiry = setTimeout(() => this.track(this.expire(job)), 14 * 86400_000).unref();
+    if (run.status === "completed" && !closed) {
+      job.expiry = yield* FiberSet.run(timers, Effect.sleep("14 days").pipe(
+        Effect.andThen(() => {
+          jobs.delete(runId);
+          return Effect.uninterruptible(release(job, false));
+        })));
     } else {
-      this.jobs.delete(runId);
-      if (!managedClosed) await this.cleanup(job, false);
+      jobs.delete(runId);
+      if (!managedClosed) yield* release(job, false);
     }
+  });
+
+  function launch(job: Job) {
+    job.busy = true;
+    job.finalizing = false;
+    job.cancelled = false;
+    spawn(execute(job).pipe(Effect.catchCause(() => Effect.gen(function*() {
+      jobs.delete(job.run.id);
+      yield* interrupted(store, job.run.id).pipe(Effect.ignore);
+      yield* release(job, true);
+      yield* Effect.logWarning("Run persistence failed");
+    }))));
   }
 
-  private async cleanup(job: Job, interrupt: boolean) {
-    if ((!job.run.externalSessionId && !job.vault) || !job.adapter.closeSession) return;
-    try {
-      await job.adapter.closeSession(job.run.externalSessionId ?? "", job.vault, interrupt);
-      await this.options.store.removeHandle(job.run.id);
-    } catch { console.warn("Managed cleanup pending for run", job.run.id); }
+  const start = Effect.fnUntraced(function*(project: Project, token: string, body: unknown) {
+    const input = yield* decode(create, body);
+    const { harness, model, mcpServers, budget, prompt, evalGroupId } = input;
+    const adapter = project.adapters[harness];
+    if (!adapter) return yield* new UnavailableError({ message: "Harness unavailable" });
+    const secrets = [token, options.adminToken, project.webhookSecret,
+      ...mcpServers.flatMap(s => [s.bearerToken, ...Object.values(s.headers ?? {})])].filter((s): s is string => !!s);
+    yield* validateInput(input, project, secrets);
+    const url = input.webhookUrl ?? project.webhookUrl;
+    let hook: Job["hook"];
+    if (url) {
+      const secret = project.webhookSecret;
+      if (!secret) return yield* new ValidationError({ message: "Webhook signing unavailable" });
+      const target = yield* webhooks.destination(url, options.allowLocalWebhooks);
+      hook = event => spawn(webhooks.deliver(target, secret, event).pipe(
+        Effect.catch(() => Effect.logWarning("Webhook delivery exhausted"))));
+    }
+    const now = new Date().toISOString();
+    const id = randomUUID();
+    const profile = input.profile ?? project.defaultProfile;
+    const run: Run = {
+      id, project: project.slug, status: "running", model, harness, profile, evalGroupId,
+      metadata: redact(input.metadata, secrets) as Run["metadata"], usage: emptyUsage(),
+      maxUsdNanos: Math.round(budget.maxUsd * 1e9), traceBlobKey: project.slug + "/" + id + "/raw.ndjson.gz",
+      startedAt: now, createdAt: now, durationMs: 0, lastSeq: 0, toolCalls: 0,
+    };
+    const config = { runId: id, harness, model, containerProfile: profile, budget, prompt, mcpServers };
+    const job: Job = { run, config, adapter, secrets, hook, trace: [], busy: true };
+    if (closed) return yield* new UnavailableError({ message: "Shutting down" });
+    yield* Effect.uninterruptible(store.create(run).pipe(Effect.tap(() => Effect.sync(() => {
+      jobs.set(id, job);
+      launch(job);
+    }))));
+    return id;
+  });
+
+  const message = Effect.fnUntraced(function*(id: string, text: string) {
+    const job = jobs.get(id);
+    if (!job || job.busy || job.run.status !== "completed" || closed) {
+      return yield* new ConflictError({ message: "No resumable session" });
+    }
+    job.busy = true;
+    if (job.expiry) yield* Fiber.interrupt(job.expiry);
+    const { run, config } = job;
+    job.config = { ...config, prompt: run.harness === "codex"
+      ? config.prompt + "\n\nAssistant:\n" + (run.finalText ?? "") + "\n\nUser:\n" + text : text };
+    run.status = "running";
+    run.startedAt = new Date().toISOString();
+    delete run.completedAt;
+    delete run.finalText;
+    launch(job);
+  }, Effect.uninterruptible);
+
+  function stop(job: Job) {
+    job.cancelled = true;
+    if (job.worker) spawn(Fiber.interrupt(job.worker));
   }
 
-  private async expire(job: Job, interrupt = false) {
-    this.jobs.delete(job.run.id);
-    clearTimeout(job.expiry);
-    await this.cleanup(job, interrupt);
-  }
+  const cancel = Effect.fnUntraced(function*(id: string) {
+    const job = jobs.get(id);
+    if (!job?.busy || job.finalizing) return yield* new ConflictError({ message: "Run is not active" });
+    stop(job);
+  });
 
-  active(id: string) { return !!this.jobs.get(id)?.active; }
-
-  async trace(run: Run) {
-    const job = this.jobs.get(run.id);
+  const trace = Effect.fnUntraced(function*(run: Run) {
+    const job = jobs.get(run.id);
     const fresh = job?.trace;
-    const old = await this.options.blobs.get(run.traceBlobKey);
-    if (job && job.trace !== fresh) return this.options.blobs.get(run.traceBlobKey).then(data => data ?? gzipSync(""));
+    const old = yield* blobs.get(run.traceBlobKey);
+    if (job && job.trace !== fresh) return (yield* blobs.get(run.traceBlobKey)) ?? gzipSync("");
     if (!fresh?.length) return old ?? gzipSync("");
     return Buffer.concat([old ?? Buffer.alloc(0), gzipSync(fresh.join(""))]);
-  }
+  });
 
-  async shutdown() {
-    this.closed = true;
-    for (const job of this.jobs.values()) {
-      if (job.active) job.active.abort();
-      else this.track(this.expire(job));
-    }
-    while (this.pending.size) await Promise.allSettled([...this.pending]);
-  }
+  yield* Effect.addFinalizer(() => Effect.gen(function*() {
+    closed = true;
+    for (const job of jobs.values()) if (job.busy && !job.finalizing) stop(job);
+    yield* FiberSet.clear(timers);
+    yield* FiberSet.awaitEmpty(pending);
+    yield* Effect.forEach(jobs.values(), job => release(job, false), { concurrency: "unbounded" });
+    jobs.clear();
+  }));
+
+  return { start, cancel, message, trace, active: (id: string) => !!jobs.get(id)?.busy };
+});
+
+export class ControlPlane extends Context.Service<ControlPlane, Effect.Success<ReturnType<typeof makeControlPlane>>>()(
+  "agent-plane/ControlPlane",
+) {
+  static layer(options: Options) { return Layer.effect(ControlPlane, makeControlPlane(options)); }
 }

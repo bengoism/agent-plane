@@ -1,3 +1,5 @@
+import { Effect } from "effect";
+import { runHarness } from "../src/runner/harness.ts";
 import assert from "node:assert/strict";
 import { randomBytes, randomInt } from "node:crypto";
 import { once } from "node:events";
@@ -94,7 +96,7 @@ async function smoke(vision: boolean) {
     const url = "http://127.0.0.1:" + address.port + "/mcp";
     assert.equal((await fetch(url, { method: "POST" })).status, 401);
     const events: NormalizedRunEvent[] = [];
-    const summary = await new CodexHarnessAdapter().run({
+    const summary = await Effect.runPromise(runHarness({
       signal: controller.signal,
       config: {
         runId, model: "gpt-6.3-astra", harness: "codex",
@@ -105,7 +107,7 @@ async function smoke(vision: boolean) {
           ? "Call zaga inspect_page once with pageNumber 1. Reply ONLY with the six equal vertical stripe colors from left to right, uppercase English words separated by spaces. If no image reply NO_IMAGE."
           : "Call bengt get_brand_rules once. Reply ONLY with the exact brand_code.",
       },
-    }, event => events.push(event));
+    }, event => events.push(event)).pipe(Effect.provide(CodexHarnessAdapter.layer())));
     const last = events.findLast(e => e.type === "text");
     const answer = last?.type === "text" ? last.text.trim() : "";
     assert(!JSON.stringify(events).includes(token));

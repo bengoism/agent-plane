@@ -1,35 +1,43 @@
-import { z } from "zod";
+import { Effect, Schema as S } from "effect";
+import { ValidationError } from "../errors.ts";
 
-const name = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
-const budget = z.strictObject({
-  maxUsd: z.number().positive(),
-  softWarnUsd: z.number().positive(),
-  timeoutMs: z.int().positive().max(2_147_483_647),
-}).refine(b => b.softWarnUsd <= b.maxUsd);
+// Reject extra keys recursively on our wire contracts. Provider envelopes are open.
+export const decode = <A>(schema: S.ConstraintDecoder<A>, input: unknown) =>
+  S.decodeUnknownEffect(schema, { onExcessProperty: "error" })(input).pipe(
+    Effect.mapError(() => new ValidationError({ message: "Invalid request" })),
+  );
 
-export const serverSpec = z.strictObject({
-  name,
-  url: z.url().refine(value => {
+export const label = S.String.check(S.isPattern(/^[A-Za-z0-9_-]{1,80}$/));
+const positive = S.Finite.check(S.isGreaterThan(0));
+const budget = S.Struct({
+  maxUsd: positive,
+  softWarnUsd: positive,
+  timeoutMs: S.Int.check(S.isGreaterThan(0), S.isLessThanOrEqualTo(2_147_483_647)),
+}).check(S.makeFilter(b => b.softWarnUsd <= b.maxUsd));
+
+export const serverSpec = S.Struct({
+  name: label,
+  url: S.Trim.check(S.makeFilter(value => {
     const url = URL.parse(value);
-    if (!url) return false;
-    return !url.username && !url.password && !url.hash &&
+    return !!url && !url.username && !url.password && !url.hash &&
       (url.protocol === "https:" || (url.protocol === "http:" && url.hostname === "127.0.0.1"));
-  }),
-  bearerToken: z.string().regex(/^[A-Za-z0-9._~+/-]+=*$/),
-  headers: z.record(z.string().regex(/^[A-Za-z0-9-]+$/), z.string().regex(/^[ -~]+$/)).optional(),
+  })),
+  bearerToken: S.String.check(S.isPattern(/^[A-Za-z0-9._~+/-]+=*$/)),
+  headers: S.optional(S.Record(S.String, S.String.check(S.isPattern(/^[ -~]+$/)))
+    .check(S.makeFilter(h => Object.keys(h).every(k => /^[A-Za-z0-9-]+$/.test(k))))),
 });
 
-export const RunContract = z.strictObject({
-  runId: name,
-  harness: z.enum(["codex", "claude-sdk", "anthropic-managed"]),
-  model: z.string().min(1),
-  containerProfile: z.enum(["studio-heavy", "light-mcp"]),
-  prompt: z.string().trim().min(1),
+export const RunContract = S.Struct({
+  runId: label,
+  harness: S.Literals(["codex", "claude-sdk", "anthropic-managed"]),
+  model: S.NonEmptyString,
+  containerProfile: S.Literals(["studio-heavy", "light-mcp"]),
+  prompt: S.Trim.check(S.isMinLength(1)),
   budget,
-  mcpServers: z.array(serverSpec),
-}).refine(c => new Set(c.mcpServers.map(s => s.name)).size === c.mcpServers.length);
+  mcpServers: S.Array(serverSpec).check(S.makeFilter(list => new Set(list.map(s => s.name)).size === list.length)),
+});
 
-export type RunConfig = z.infer<typeof RunContract>;
+export type RunConfig = typeof RunContract.Type;
 export type HarnessKind = RunConfig["harness"];
 export type ContainerProfile = RunConfig["containerProfile"];
 export type BudgetConfig = RunConfig["budget"];

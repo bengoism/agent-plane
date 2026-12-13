@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { listen } from "./loopback.ts";
+import { HarnessError } from "../errors.ts";
 import { createServer } from "node:http";
-import { z } from "zod";
+import { Effect, Schema as S } from "effect";
 import type { Tokens, Usage } from "../contracts/index.ts";
 import { priceUsdNanos } from "../contracts/pricing.ts";
 
@@ -22,20 +23,20 @@ export function addUsage(model: string, previous: Usage, delta: Tokens): Usage {
   return next;
 }
 
-const record = z.object({
-  observedTimeUnixNano: z.string(),
-  attributes: z.array(z.object({ key: z.string(), value: z.object({
-    intValue: z.string().optional(), stringValue: z.string().optional(),
+const record = S.Struct({
+  observedTimeUnixNano: S.String,
+  attributes: S.Array(S.Struct({ key: S.String, value: S.Struct({
+    intValue: S.optionalKey(S.String), stringValue: S.optionalKey(S.String),
   }) })),
 });
-const logs = z.object({ resourceLogs: z.array(z.object({
-  scopeLogs: z.array(z.object({ logRecords: z.array(record) })),
+const logs = S.Struct({ resourceLogs: S.Array(S.Struct({
+  scopeLogs: S.Array(S.Struct({ logRecords: S.Array(record) })),
 })) });
 
 // 0.177.3 batches response.completed counters before the JSONL turn total.
 // Keep only numeric counters. The exporter may also send unrelated sensitive logs.
 export function readCounters(body: string, seen: Set<string>, onUsage: (delta: Tokens) => void) {
-  for (const resource of logs.parse(JSON.parse(body)).resourceLogs) {
+  for (const resource of S.decodeUnknownSync(logs)(JSON.parse(body)).resourceLogs) {
     for (const scope of resource.scopeLogs) {
       for (const log of scope.logRecords) {
         const fields = Object.fromEntries(log.attributes.map(({ key, value }) =>
@@ -56,7 +57,7 @@ export function readCounters(body: string, seen: Set<string>, onUsage: (delta: T
   }
 }
 
-export async function startMeter(onUsage: (delta: Tokens) => void, fail: () => void) {
+export const startMeter = Effect.fnUntraced(function*(onUsage: (delta: Tokens) => void, fail: () => void) {
   const path = "/" + randomUUID();
   const seen = new Set<string>();
   const server = createServer(async (req, res) => {
@@ -77,17 +78,6 @@ export async function startMeter(onUsage: (delta: Tokens) => void, fail: () => v
       fail();
     }
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("No TCP address");
-  return {
-    url: "http://127.0.0.1:" + address.port + path,
-    close() {
-      return new Promise<void>(resolve => {
-        server.close(() => resolve());
-        server.closeAllConnections();
-      });
-    },
-  };
-}
+  const host = yield* listen(server, new HarnessError());
+  return { url: "http://" + host + path };
+});

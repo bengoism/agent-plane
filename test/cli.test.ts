@@ -1,3 +1,4 @@
+import { Effect } from "effect";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -5,7 +6,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RunContract } from "../src/contracts/index.ts";
+import { decode, RunContract } from "../src/contracts/index.ts";
 
 const spec = {
   runId: "cli", harness: "codex", model: "gpt-6.3-astra", prompt: "ping", containerProfile: "light-mcp",
@@ -36,13 +37,14 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":1
 });
 
 test("rejects malformed or insecure specs before launch", () => {
+  const valid = (value: unknown) => Effect.runSync(Effect.isSuccess(decode(RunContract, value)));
   const server = { name: "x", url: "https://example.org", bearerToken: "test" };
   for (const change of [
     { url: "bad" }, { url: "http://example.org" }, { url: "https://name:password@example.org" },
     { name: "x.url" }, { bearerToken: "x\r\n" }, { headers: { "X-Tenant": "a\nb" } },
   ]) {
-    assert(!RunContract.safeParse({ ...spec, mcpServers: [{ ...server, ...change }] }).success);
+    assert(!valid({ ...spec, mcpServers: [{ ...server, ...change }] }));
   }
-  assert(!RunContract.safeParse({ ...spec, mcpServers: [server, server] }).success);
-  assert(!RunContract.safeParse({ ...spec, budget: { ...spec.budget, maxUsd: 0 } }).success);
+  assert(!valid({ ...spec, mcpServers: [server, server] }));
+  assert(!valid({ ...spec, budget: { ...spec.budget, maxUsd: 0 } }));
 });
