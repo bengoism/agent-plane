@@ -30,28 +30,37 @@ spend and rotate client keys or webhook secrets.
 
 ![Two demo projects with masked key prefixes, BYOK settings and monthly budgets](docs/assets/inspector-projects.png)
 
-## 60-second quickstart
+## Get started
 
-Use Linux, Node.js 22.18+ and Bash. For a fresh local database, save a strong
-admin password and a 32-byte key (generate with `openssl rand -base64 32`)
-in your password manager. Reuse both across restarts.
+Docker Compose starts the Node API, Run Inspector, PostgreSQL 17 with row-level
+security (RLS) and a private `light-mcp` runner. The runner includes **Codex CLI**
+and **Claude Agent SDK**. You don't need Node.js or Codex on the host.
 
-```bash
-read -rsp 'Admin password: ' ADMIN_TOKEN && echo
-read -rsp 'Encryption key: ' ENCRYPTION_KEY && echo
-export ADMIN_TOKEN ENCRYPTION_KEY
-npm ci && npm test && npm run dev
-```
+1. In a fresh checkout with Docker Compose v2 and OpenSSL, create a private config.
 
-Open [Run Inspector](http://127.0.0.1:8787/ui) as `admin` with that password.
-Tests use simulated providers. You can explore the UI without a provider key.
-The local server stores SQLite and traces in `.agent-plane/`.
+   ```sh
+   umask 077 && cp .env.example .env
+   ```
+
+2. Run `openssl rand -hex 32` once per blank in `.env` or
+   [generate all five secrets at once](docs/self-host.md#start-in-three-steps).
+   Back up the secrets and reuse them across restarts.
+
+3. Start the stack, then open [http://127.0.0.1:8787/ui](http://127.0.0.1:8787/ui)
+   as `admin` with `ADMIN_TOKEN` from `.env`. You can explore without a provider key.
+
+   ```sh
+   docker compose up -d
+   ```
+
+For **studio-heavy** (Playwright, Chromium and LibreOffice), uncomment
+`RUNNER_HEAVY_URL` in `.env` and run `docker compose --profile heavy up -d`.
 
 ### Start a run
 
 For a **billable** request, choose **Projects → New project**, select
 `light-mcp` and add an Anthropic API key. Save the project key and webhook
-secret when shown. In another terminal, enter the **project** key below.
+secret when shown. In Bash, enter the **project** key when prompted.
 
 ```bash
 read -rsp 'Project API key: ' PROJECT_API_KEY && echo
@@ -65,15 +74,13 @@ curl -sS http://127.0.0.1:8787/v1/runs \
   }'
 ```
 
-A `202` response includes a `runId`. Open **Runs** to follow it. To compare
-with Codex, install Codex CLI 0.177.3, add a Codex API key to the same project
-and repeat with `"harness":"codex","model":"gpt-6.3-astra"`.
+A `202` response includes a `runId`. To try Codex in the same container, add a
+Codex API key to the project and repeat with `"harness":"codex","model":"gpt-6.3-astra"`.
+Keep `evalGroupId` set to `hello` and compare both runs in **Runs**.
 
-## Self-host with Docker Compose
-
-Follow the [three-step setup](docs/self-host.md) to generate secrets, then
-run `docker compose up -d` for the Node API, Inspector, PostgreSQL and a
-private `light-mcp` runner. The optional `heavy` profile adds `studio-heavy`.
+**Local dev without Docker** requires Linux and Node.js 22.18+.
+[Export the required secrets](docs/architecture.md#local-control-plane), then run
+`npm ci && npm test && npm run dev`. SQLite and traces live in `.agent-plane/`.
 
 ## API overview
 
@@ -91,7 +98,10 @@ The admin token grants access across all projects.
 | Admin | `GET /v1/projects/:slug` · `PATCH /v1/projects/:slug` | Inspect, configure or suspend |
 | Admin | `POST /v1/projects/:slug/rotate-key` · `POST /v1/projects/:slug/rotate-webhook-secret` | Replace a credential |
 
-## Architecture and portability
+## Modular & pluggable infrastructure
+
+The core uses Effect v4 layers (`Layer`). You can swap each adapter independently
+while keeping the same Fetch router and run API.
 
 ```text
 Client or Inspector
@@ -101,19 +111,23 @@ Client or Inspector
    One coordinator per database
         +-- snapshots and events  -> SQLite or PostgreSQL
         +-- compressed traces     -> local files or R2
-        +-- Codex / Claude SDK    -> Node or private Docker runner :8080
+        +-- Codex / Claude SDK    -> Node or private HTTP runner :8080
         +-- Managed Agents        -> Anthropic API
 ```
 
-- **Portable** — The router, orchestration, metering and runner protocol sit
-  outside the Cloudflare adapters. PostgreSQL uses native row-level security
-  with no Supabase dependency.
-- **Cloudflare** — The supplied deployment uses a Durable Object, Hyperdrive,
-  R2 and Containers. See [deployment options](docs/architecture.md#self-hosting-outside-cloudflare)
-  for other storage and runner configurations.
+| Layer | Options |
+| --- | --- |
+| Runtime | Node HTTP ([Docker Compose](docs/self-host.md), VPS, Fly) or [Cloudflare Worker + Durable Object](docs/deploy.md) |
+| Database | Standard PostgreSQL with native RLS (Neon, Supabase, RDS, self-hosted) or local SQLite |
+| Traces | Local disk volume or Cloudflare R2. Implement the `Bucket` interface for S3 or MinIO. |
+| Sandboxes | Private Docker runners (Compose for trusted hosts and workloads), Cloudflare Containers (microVMs) or custom Firecracker, Fly or Kata runners over the shared HTTP protocol on `:8080` |
+| Harnesses | Codex CLI, Claude Agent SDK and optional Anthropic Managed Agents behind one `Harness` contract |
+
+See [how to wire your own storage and runner adapters](docs/architecture.md#self-hosting-outside-cloudflare).
 
 ## Documentation
 
+- [Self-host with Docker Compose](docs/self-host.md)
 - [Architecture, API reference and standalone runner](docs/architecture.md)
 - [Metering, model rates and budget limits](docs/metering.md)
 - [Cloudflare deployment checklist](docs/deploy.md)
