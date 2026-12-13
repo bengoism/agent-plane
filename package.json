@@ -13,11 +13,17 @@
     "dev": "node src/server/dev.ts"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261210.1",
+    "@electric-sql/pglite": "^0.6.3",
+    "@types/emscripten": "^1.41.6",
     "@types/node": "^22.20.8",
     "jpeg-js": "^0.4.4",
-    "typescript": "5.9"
+    "typescript": "5.9",
+    "wrangler": "^4.173.1"
   },
   "dependencies": {
-    "effect": "^4.2.1"
+    "@anthropic-ai/claude-agent-sdk": "^0.3.346",
+    "effect": "^4.2.1",
+    "postgres": "^4.3.0"
   }
 }

@@ -7,7 +7,9 @@ TypeScript monorepo/service for harness-agnostic managed agent runs.
 
 ## Effect v4 conventions
 
-- Keep `effect@^4.2.1` as the only runtime dependency. Check the installed
+- Keep `effect@^4.2.1`, `postgres` (Hyperdrive) and the Node-only Claude Agent SDK
+  as the only runtime dependencies. Keep SDK and subprocess imports out of the Worker.
+  Check the installed
   `node_modules/effect/dist/*.d.ts` before using unfamiliar APIs.
 - Compose workflows with `Effect.gen` and `yield*`. Use `Effect.fnUntraced`
   for reusable generator functions. Keep pure calculations synchronous.

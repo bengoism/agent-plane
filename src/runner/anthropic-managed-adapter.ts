@@ -2,7 +2,7 @@ import { Effect, Layer, Schema as S } from "effect";
 import { HarnessError, ValidationError } from "../errors.ts";
 import { decode, RunContract, type EventBody, type Outcome, type Usage } from "../contracts/index.ts";
 import { Harness, withDeadline, type Emit, type HarnessAdapter, type RunContext } from "./harness.ts";
-import { addUsage, emptyUsage } from "./meter.ts";
+import { addUsage, emptyUsage } from "../contracts/usage.ts";
 import { mask, redact } from "./redact.ts";
 
 const id = S.String.check(S.isPattern(/^[\w-]+$/));

@@ -33,7 +33,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       return yield* new ValidationError({ message: "Invalid request" });
     }
     const secrets = mcpServers.flatMap(s => [s.bearerToken, ...Object.values(s.headers ?? {})]);
-    secrets.push(...ctx.secrets ?? []);
+    secrets.push(process.env.CODEX_API_KEY ?? "", ...ctx.secrets ?? []);
     const start = performance.now();
     const stopped = yield* Deferred.make<never, HarnessError | BudgetExceededError>();
     let seq = 0;

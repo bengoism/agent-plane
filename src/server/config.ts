@@ -10,6 +10,7 @@ export interface Project {
   slug: string;
   apiKeyHash: Buffer;
   defaultProfile: "light-mcp" | "studio-heavy";
+  lockDestinations?: boolean;
   mcpUrls?: string[];
   webhookUrl?: string;
   webhookSecret?: string;
@@ -35,8 +36,8 @@ const fields = RunContract.fields;
 export const message = S.Struct({ text: fields.prompt });
 const money = (usd: number) => Number.isSafeInteger(Math.round(usd * 1e9)) && Math.round(usd * 1e9) / 1e9 === usd;
 export const create = S.Struct({
-  harness: S.Literals(["codex", "anthropic-managed"]),
-  model: S.Literals(["gpt-6.3-astra", "claude-opus-5-5"]),
+  harness: fields.harness,
+  model: S.Literals(["gpt-6.3-astra", "claude-opus-5-5", "claude-sonnet-5-5"]),
   profile: S.optionalKey(fields.containerProfile),
   prompt: fields.prompt,
   mcpServers: fields.mcpServers.check(S.isMaxLength(16)).pipe(S.withDecodingDefaultKey(Effect.succeed([]))),
@@ -46,12 +47,16 @@ export const create = S.Struct({
   webhookUrl: S.optionalKey(S.Trim.check(S.isMaxLength(2048), S.makeFilter(v => URL.canParse(v)))),
 }).check(
   S.makeFilter(v => (v.harness === "codex") === (v.model === "gpt-6.3-astra")),
-  S.makeFilter(v => v.harness === "codex" || (Math.round(v.budget.maxUsd * 100) / 100 === v.budget.maxUsd &&
+  S.makeFilter(v => v.harness !== "anthropic-managed" || (v.model === "claude-opus-5-5" && Math.round(v.budget.maxUsd * 100) / 100 === v.budget.maxUsd &&
     v.mcpServers.every(s => !Object.keys(s.headers ?? {}).length))),
   S.makeFilter(v => v.mcpServers.every(s => Object.keys(s.headers ?? {}).length <= 8)),
 );
 
 export const validateInput = Effect.fnUntraced(function*(input: typeof create.Type, project: Project, secrets: string[]) {
+  if (project.lockDestinations && ((input.profile && input.profile !== project.defaultProfile) ||
+      (input.webhookUrl && input.webhookUrl !== project.webhookUrl))) {
+    return yield* new ValidationError({ message: "Invalid request" });
+  }
   if (input.evalGroupId && mask(input.evalGroupId, secrets) !== input.evalGroupId) {
     return yield* new ValidationError({ message: "Invalid eval group" });
   }
