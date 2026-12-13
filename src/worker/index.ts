@@ -2,10 +2,9 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import type { DurableObjectState, Fetcher, Hyperdrive, R2Bucket, Request as WorkerRequest } from "@cloudflare/workers-types";
 import { Effect, Layer, Schedule, Schema as S } from "effect";
 import { RunContract } from "../contracts/index.ts";
-import { HarnessError, WebhookDeliveryError } from "../errors.ts";
+import { HarnessError } from "../errors.ts";
 import { encryptionKey } from "../storage/crypto.ts";
-import { workerDestination } from "./destination.ts";
-import { delivery, WebhookDispatcher } from "../server/dispatcher.ts";
+import { workerWebhooks } from "./destination.ts";
 import { createFetchHandler } from "../server/fetch.ts";
 import { PgStoreLayer } from "../storage/pg-store.ts";
 import { R2BlobStoreLayer } from "../storage/r2-store.ts";
@@ -22,18 +21,6 @@ interface Env extends Bindings {
   CODEX_API_KEY?: string;
 }
 
-const webhooks = Layer.succeed(WebhookDispatcher, {
-  destination: raw => workerDestination(raw),
-  deliver: delivery(({ url }, headers, body) => Effect.tryPromise({
-    try: async signal => {
-      const response = await fetch(url, { method: "POST", headers, body, signal, redirect: "error" });
-      await response.body?.cancel();
-      if (!response.ok) throw new WebhookDeliveryError();
-    },
-    catch: () => new WebhookDeliveryError(),
-  })),
-});
-
 async function initialize(env: Env) {
   if (!env.ADMIN_TOKEN || !env.RUNNER_SECRET) throw new Error("Missing secrets");
   const key = await Effect.runPromise(encryptionKey(env.ENCRYPTION_KEY));
@@ -45,7 +32,7 @@ async function initialize(env: Env) {
       codex: CloudflareContainerHarnessLayer("codex", env),
       "claude-sdk": CloudflareContainerHarnessLayer("claude-sdk", env),
     },
-  }, storage, webhooks, async name => {
+  }, storage, workerWebhooks(env), async name => {
     const asset = await env.ASSETS.fetch("https://assets/" + name);
     if (!asset.ok) throw new Error("Missing asset");
     return asset.text();
@@ -116,20 +103,27 @@ class RunnerContainer {
         if (container.running) await container.destroy();
         return new Response(null, { status: 204 });
       }
-      const config = S.decodeUnknownSync(RunContract)(await request.clone().json());
-      if (this.cancelled || container.running) return new Response(null, { status: 409 });
-      const codex = config.harness === "codex";
-      if (!request.headers.get("x-provider-api-key")) return new Response(null, { status: 422 });
-      if (this.light) {
-        const origins = [...new Set([codex ? "https://api.openai.com" : "https://api.anthropic.com",
-          ...config.mcpServers.map(s => new URL(s.url).origin)])];
-        const handler = (this.state.exports as Exports).LightEgress({ props: { origins } });
-        for (const origin of origins) await container.interceptOutboundHttps(new URL(origin).hostname, handler);
+      if (path === "/internal/webhook" && !this.light) {
+        // A separate named instance, isolated from every run. Only signed bytes
+        // enter this container, never the webhook signing key or provider keys.
+        if (!container.running) container.start({ image: container.images.base!, enableInternet: true,
+          instance: "standard-1", env: { RUNNER_SECRET: this.env.RUNNER_SECRET, WEBHOOK_ONLY: "1" } });
+      } else {
+        const config = S.decodeUnknownSync(RunContract)(await request.clone().json());
+        if (this.cancelled || container.running) return new Response(null, { status: 409 });
+        const codex = config.harness === "codex";
+        if (!request.headers.get("x-provider-api-key")) return new Response(null, { status: 422 });
+        if (this.light) {
+          const origins = [...new Set([codex ? "https://api.openai.com" : "https://api.anthropic.com",
+            ...config.mcpServers.map(s => new URL(s.url).origin)])];
+          const handler = (this.state.exports as Exports).LightEgress({ props: { origins } });
+          for (const origin of origins) await container.interceptOutboundHttps(new URL(origin).hostname, handler);
+        }
+        if (this.cancelled) return new Response(null, { status: 409 });
+        container.start({ image: container.images.base!, enableInternet: !this.light,
+          instance: this.light ? "standard-1" : "standard-3",
+          env: { RUNNER_SECRET: this.env.RUNNER_SECRET } });
       }
-      if (this.cancelled) return new Response(null, { status: 409 });
-      container.start({ image: container.images.base!, enableInternet: !this.light,
-        instance: this.light ? "standard-1" : "standard-3",
-        env: { RUNNER_SECRET: this.env.RUNNER_SECRET } });
       await container.setInactivityTimeout(30000);
       const probe = Effect.tryPromise({
         try: async signal => {
@@ -146,7 +140,7 @@ class RunnerContainer {
       this.ready = true;
       return await forward();
     } catch {
-      if (container.running) await container.destroy().catch(() => {});
+      if (path !== "/internal/webhook" && container.running) await container.destroy().catch(() => {});
       return new Response(null, { status: 502 });
     }
   }

@@ -41,6 +41,7 @@ function snapshot(r: Row): Run {
       cachedInputTokens: number(r.cached_input_tokens), cacheWriteInputTokens: number(r.cache_write_input_tokens),
       costUsdNanos: number(r.cost_nanodollars) },
     traceBlobKey: String(r.trace_blob_key), metadata: r.metadata_json as Run["metadata"],
+    monthBaseNanos: number(r.month_base_nanodollars) || undefined,
     maxUsdNanos: number(r.max_usd_nanodollars), errorMessage: r.error_message as string ?? undefined,
     createdAt: time(r.created_at), startedAt: time(r.started_at), completedAt: r.completed_at ? time(r.completed_at) : undefined,
     durationMs: number(r.duration_ms), lastSeq: number(r.last_seq), toolCalls: number(r.tool_calls),
@@ -61,9 +62,9 @@ export const PgStoreLayer = (source: string | Transaction) => Layer.effectContex
         encode(p.api_key_hash,'hex') AS digest,encode(p.webhook_secret_enc,'hex') AS hook,
         encode(p.provider_keys_enc,'hex') AS keys_enc,
         (SELECT coalesce(sum(CASE WHEN $3::boolean AND status='running'
-          THEN greatest(cost_nanodollars,max_usd_nanodollars) ELSE cost_nanodollars END),0) FROM agent_runs WHERE project_id=p.id
-          AND created_at >= date_trunc('month',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
-          AND created_at < (date_trunc('month',now() AT TIME ZONE 'UTC') + interval '1 month') AT TIME ZONE 'UTC') AS spend
+          THEN greatest(cost_nanodollars,max_usd_nanodollars) ELSE cost_nanodollars END - month_base_nanodollars),0) FROM agent_runs WHERE project_id=p.id
+          AND started_at >= date_trunc('month',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+          AND started_at < (date_trunc('month',now() AT TIME ZONE 'UTC') + interval '1 month') AT TIME ZONE 'UTC') AS spend
       FROM projects p WHERE ($1::text IS NULL OR slug=$1)
         AND ($2::text IS NULL OR api_key_hash=decode($2,'hex')) ORDER BY slug`,
       [slug ?? null, digest?.toString("hex") ?? null, includeReservations ? "true" : "false"]);
@@ -133,11 +134,11 @@ export const PgStoreLayer = (source: string | Transaction) => Layer.effectContex
       const rows = await q(`UPDATE agent_runs SET status=$3, external_session_id=$4, input_tokens=$5,
         cached_input_tokens=$6, cache_write_input_tokens=$7, output_tokens=$8, cost_nanodollars=$9,
         max_usd_nanodollars=$10, error_message=$11, started_at=$12, completed_at=$13, duration_ms=$14,
-        last_seq=$15, tool_calls=$16, final_text=$17
+        last_seq=$15, tool_calls=$16, final_text=$17, month_base_nanodollars=$18
         WHERE id=$1 AND project_id=$2 AND last_seq=$15::bigint-1 RETURNING id`,
         [r.id, id, r.status, r.externalSessionId ?? null, u.inputTokens, u.cachedInputTokens,
           u.cacheWriteInputTokens, u.outputTokens, u.costUsdNanos, r.maxUsdNanos, r.errorMessage ?? null,
-          r.startedAt, r.completedAt ?? null, r.durationMs, r.lastSeq, r.toolCalls, r.finalText ?? null]);
+          r.startedAt, r.completedAt ?? null, r.durationMs, r.lastSeq, r.toolCalls, r.finalText ?? null, r.monthBaseNanos ?? 0]);
       if (!rows.length) throw new StorageError();
       await q(`INSERT INTO agent_run_events(run_id,seq,ts,type,payload_json)
         VALUES ($1,$2,$3,$4,$5::text::jsonb)`, [r.id, event.seq, event.ts, event.type, JSON.stringify(event)]);

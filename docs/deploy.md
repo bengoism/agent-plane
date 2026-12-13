@@ -99,5 +99,6 @@ project key to the run API. Keep administrator access separate from clients.
 
 Test real provider access and signed webhook delivery in staging. Use public
 HTTPS hostnames with public DNS records. The Worker validates addresses with
-DNS over HTTPS and disables redirects. Keep request headers, request bodies
+DNS over HTTPS. A dedicated webhook-only container uses the pinned IP for
+every attempt and disables redirects. Keep request headers, request bodies
 and one-time responses out of logs.

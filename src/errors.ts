@@ -10,7 +10,8 @@ export class ValidationError extends Data.TaggedError("ValidationError")<{
 export class ContentTypeError extends Data.TaggedError("ContentTypeError") {}
 export class PayloadTooLargeError extends Data.TaggedError("PayloadTooLargeError") {}
 export class ConflictError extends Data.TaggedError("ConflictError")<{
-  message: "No resumable session" | "Run is not active" | "Project already exists" | "Project changed, retry";
+  message: "No resumable session" | "Run is not active" | "Project already exists" | "Project changed, retry"
+    | "Managed run is active" | "Managed cleanup pending";
 }> {}
 export class UnavailableError extends Data.TaggedError("UnavailableError")<{
   message: "Harness unavailable" | "Shutting down";

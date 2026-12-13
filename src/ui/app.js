@@ -206,14 +206,14 @@ function modal(title) {
   heading.id = "dialog-title";
   dialog.setAttribute("aria-labelledby", heading.id);
   dialog.append(heading);
-  dialog.onclose = () => {
+  function clear() {
+    window.removeEventListener("pagehide", clear);
+    dialog.onclose = null;
     dialog.replaceChildren();
     dialog.remove();
-  };
-  window.addEventListener("pagehide", () => {
-    dialog.replaceChildren();
-    dialog.remove();
-  }, { once: true });
+  }
+  dialog.onclose = clear;
+  window.addEventListener("pagehide", clear, { once: true });
   document.body.append(dialog);
   return dialog;
 }
@@ -333,6 +333,13 @@ function editProject(p) {
         if (p) data[key] = null;
         else delete data[key];
       }
+    }
+    if (p) {
+      // A stale browser tab must never reinstate an unrelated setting.
+      for (const key of Object.keys(data)) {
+        if (JSON.stringify(data[key]) === JSON.stringify(p[key])) delete data[key];
+      }
+      if (!Object.keys(data).length) return dialog.close();
     }
     submit.disabled = true;
     try {

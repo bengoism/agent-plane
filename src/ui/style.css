@@ -92,7 +92,7 @@ nav a[aria-current] { box-shadow: 0 3px var(--green); padding-block: 8px; }
 .providers { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding-block: 14px; border-block: 1px solid var(--line); }
 .actions, .credential { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: auto; }
 .actions button { margin: 0; }
-.dialog, dialog { color: inherit; max-width: min(94vw, 600px); width: 100%; border: 0; border-radius: 14px; padding: 24px; }
+dialog { color: inherit; max-width: min(94vw, 600px); width: 100%; border: 0; border-radius: 14px; padding: 24px; }
 dialog::backdrop { background: #10242475; }
 dialog form { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 20px; }
 .wide { grid-column: 1 / -1; }

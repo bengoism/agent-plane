@@ -1,6 +1,6 @@
 import { Effect, Schema as S } from "effect";
 import { decode, RunContract } from "../contracts/index.ts";
-import { ConflictError, CryptoError, NotFoundError } from "../errors.ts";
+import { ConflictError, CryptoError, NotFoundError, type StorageError } from "../errors.ts";
 import { ControlPlaneStore, type ProjectRecord } from "../storage/index.ts";
 import { newCredentials, open, seal } from "../storage/crypto.ts";
 import { hash, money } from "./config.ts";
@@ -70,12 +70,16 @@ const configure = Effect.fnUntraced(function*(key: CryptoKey, p: ProjectRecord, 
   p.defaultProfile = input.defaultProfile ?? p.defaultProfile;
   p.mcpUrls = input.mcpUrls ?? p.mcpUrls;
   if (input.providerKeys) {
-    const merged = { ...yield* providerKeys(key, p), ...input.providerKeys };
+    const previous = yield* providerKeys(key, p);
+    const merged = { ...previous, ...input.providerKeys };
     const filtered = Object.fromEntries(Object.entries(merged).filter(([, v]) => v !== null));
     p.providerKeysEnc = Object.keys(filtered).length ? yield* seal(key, p.id, "provider_keys", JSON.stringify(filtered)) : null;
     p.providers = { codexByok: !!merged.codexApiKey, anthropicByok: !!merged.anthropicApiKey,
       anthropicManaged: !!(merged.managedAgentId && merged.managedEnvironmentId) };
+    return (["anthropicApiKey", "managedAgentId", "managedEnvironmentId"] as const)
+      .some(k => previous[k] !== (merged[k] ?? undefined));
   }
+  return false;
 });
 
 export const provision = Effect.fnUntraced(function*(key: CryptoKey, body: unknown) {
@@ -96,7 +100,9 @@ export const provision = Effect.fnUntraced(function*(key: CryptoKey, body: unkno
   return { project: view(yield* lookup(slug)), apiKey, webhookSecret };
 });
 
-export const projectRequest = Effect.fnUntraced(function*(key: CryptoKey, method: string, path: string, body?: unknown) {
+export const projectRequest = Effect.fnUntraced(function*(key: CryptoKey,
+  save: (p: ProjectRecord, managedChanged: boolean) => Effect.Effect<boolean, ConflictError | StorageError>,
+  method: string, path: string, body?: unknown) {
   if (path === "/v1/projects") {
     if (method === "GET") return { projects: (yield* (yield* ControlPlaneStore).projects()).map(view) };
     if (method === "POST") return yield* provision(key, body);
@@ -108,8 +114,9 @@ export const projectRequest = Effect.fnUntraced(function*(key: CryptoKey, method
   const action = match[2];
   if (!action && method === "GET") return view(p);
   let result;
+  let managedChanged = false;
   if (!action && method === "PATCH") {
-    yield* configure(key, p, yield* decode(patch, body));
+    managedChanged = yield* configure(key, p, yield* decode(patch, body));
   } else if (method === "POST" && action === "rotate-key") {
     const { apiKey } = newCredentials();
     p.apiKeyHash = hash(apiKey);
@@ -120,7 +127,7 @@ export const projectRequest = Effect.fnUntraced(function*(key: CryptoKey, method
     p.webhookSecretEnc = yield* seal(key, p.id, "webhook_secret", webhookSecret);
     result = { webhookSecret };
   } else return yield* new NotFoundError();
-  if (!(yield* (yield* ControlPlaneStore).saveProject(p))) {
+  if (!(yield* save(p, managedChanged))) {
     return yield* new ConflictError({ message: "Project changed, retry" });
   }
   return result ?? view(yield* lookup(p.slug));

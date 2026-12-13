@@ -1,13 +1,14 @@
-import { Effect, Schema as S } from "effect";
-import { WebhookSsrfError } from "../errors.ts";
+import { Effect, Layer, Schema as S } from "effect";
+import { delivery, WebhookDispatcher } from "../server/dispatcher.ts";
+import type { Bindings } from "./container-harness.ts";
+import { WebhookDeliveryError, WebhookSsrfError } from "../errors.ts";
 
 const dns = S.Struct({
   Status: S.Int,
   Answer: S.optionalKey(S.Array(S.Struct({ type: S.Int, data: S.String }))),
 });
 
-// Workers fetch uses the public network. Keep the approved HTTPS URL fixed,
-// reject non-public DNS answers at configuration and dispatch, never redirect.
+// Reject any non-public DNS answer at configuration and run start.
 function publicIp(value: string) {
   if (value.includes(":")) {
     const host = URL.parse("https://[" + value + "]")?.hostname;
@@ -45,3 +46,25 @@ export const workerDestination = (raw: string, resolve = fetch) => Effect.tryPro
   },
   catch: () => new WebhookSsrfError(),
 }).pipe(Effect.timeout(5000), Effect.mapError(() => new WebhookSsrfError()));
+
+// Worker fetch would resolve the name again. Delegate the pinned TLS connection
+// to the same Node transport used locally, without delegating the signing key.
+export function workerWebhooks(env: Pick<Bindings, "STUDIO_HEAVY" | "RUNNER_SECRET">) {
+  const send = delivery(({ url, address }, headers, body) => Effect.tryPromise({
+    try: async signal => {
+      const relay = env.STUDIO_HEAVY.getByName("webhook-delivery");
+      const response = await relay.fetch(new Request("https://runner/internal/webhook", {
+        method: "POST", signal, headers: { authorization: "Bearer " + env.RUNNER_SECRET, "content-type": "application/json" },
+        body: JSON.stringify({ url: url.href, address, headers, body }),
+      }));
+      await response.body?.cancel();
+      if (!response.ok) throw new WebhookDeliveryError();
+    },
+    catch: () => new WebhookDeliveryError(),
+  }));
+  return Layer.succeed(WebhookDispatcher, {
+    destination: raw => workerDestination(raw),
+    // Allow time for cold start. The relay limits each outbound request to 3s.
+    deliver: (target, secret, event) => send(target, secret, event, 40000),
+  });
+}

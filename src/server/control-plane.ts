@@ -17,6 +17,7 @@ import { WebhookDispatcher, type Notification } from "./dispatcher.ts";
 
 interface Job {
   run: Run;
+  projectId: string;
   config: RunConfig;
   adapter: HarnessLayer;
   apiKey: string;
@@ -111,11 +112,11 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
   const jobs = new Map<string, Job>();
   // One coordinator owns this database. Serialize only admission, never execution.
   const admissions = new Map<string, Semaphore.Semaphore>();
-  function admission(project: ProjectRecord) {
-    let gate = admissions.get(project.id);
+  function admission(id: string) {
+    let gate = admissions.get(id);
     if (!gate) {
       gate = Semaphore.makeUnsafe(1);
-      admissions.set(project.id, gate);
+      admissions.set(id, gate);
     }
     return gate.withPermits(1);
   }
@@ -136,6 +137,31 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     if (!run.externalSessionId && !vault) return Effect.void;
     return cleanup(store, adapter, { runId: run.id, session: run.externalSessionId ?? "", vault }, interrupt, run.project);
   }
+
+  // Serialize project writes with admission. Never combine an old hosted
+  // session or vault with a new account, agent or environment.
+  const saveProject = (project: ProjectRecord, managedChanged: boolean) =>
+    admission(project.id)(Effect.gen(function*() {
+      if (managedChanged) {
+        const [current] = yield* store.projects({ slug: project.slug });
+        if (!current || current.revision !== project.revision) return false;
+        const hosted = [...jobs.values()].filter(job =>
+          job.projectId === project.id && job.run.harness === "anthropic-managed");
+        if (hosted.some(job => job.busy)) return yield* new ConflictError({ message: "Managed run is active" });
+        for (const job of hosted) {
+          jobs.delete(job.run.id);
+          if (job.expiry) yield* Fiber.interrupt(job.expiry);
+          yield* release(job, false);
+        }
+        // Includes unfinished cleanup from restart or a failed release.
+        for (const handle of yield* store.handles()) {
+          if (yield* store.get(handle.runId, project.slug)) {
+            return yield* new ConflictError({ message: "Managed cleanup pending" });
+          }
+        }
+      }
+      return yield* store.saveProject(project);
+    }).pipe(Effect.uninterruptible));
 
   const execute = Effect.fnUntraced(function*(job: Job) {
     const { run, config, secrets, adapter, hook } = job;
@@ -266,10 +292,10 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     notify(run.status === "failed" ? "run.failed" : "run.completed");
     if (run.status === "completed" && !closed) {
       job.expiry = yield* FiberSet.run(timers, Effect.sleep("14 days").pipe(
-        Effect.andThen(() => {
+        Effect.andThen(admission(job.projectId)(Effect.suspend(() => {
           jobs.delete(runId);
           return Effect.uninterruptible(release(job, false));
-        })));
+        })))));
     } else {
       jobs.delete(runId);
       if (!managedClosed) yield* release(job, false);
@@ -315,13 +341,16 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     const input = yield* decode(create, body);
     const { harness, model, mcpServers, prompt, evalGroupId } = input;
     if (project.status === "suspended") return yield* new ForbiddenError();
+    if (project.monthlyBudgetNanos !== null && project.monthSpendNanos >= project.monthlyBudgetNanos) {
+      return yield* new MonthlyBudgetExceededError();
+    }
     yield* validateInput(input, project, options.allowLocalWebhooks);
     const ready = yield* prepare(project, token, input);
     const { secrets } = ready;
     if (evalGroupId && mask(evalGroupId, secrets) !== evalGroupId) {
       return yield* new ValidationError({ message: "Invalid eval group" });
     }
-    return yield* admission(project)(Effect.gen(function*() {
+    return yield* admission(project.id)(Effect.gen(function*() {
       const current = yield* recheck(project, token);
       const maxUsdNanos = yield* limit(current, harness, Math.round(input.budget.maxUsd * 1e9));
       const maxUsd = maxUsdNanos / 1e9;
@@ -336,7 +365,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
         startedAt: now, createdAt: now, durationMs: 0, lastSeq: 0, toolCalls: 0,
       };
       const config = { runId: id, harness, model, containerProfile: profile, budget, prompt, mcpServers };
-      const job: Job = { run, config, ...ready, trace: [], busy: true };
+      const job: Job = { run, projectId: project.id, config, ...ready, trace: [], busy: true };
       if (closed) return yield* new UnavailableError({ message: "Shutting down" });
       yield* Effect.uninterruptible(store.create(run).pipe(Effect.tap(() => Effect.sync(() => {
         jobs.set(id, job);
@@ -357,13 +386,14 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
       return yield* new ValidationError({ message: "Invalid request" });
     }
     const ready = yield* prepare(project, token, job.config);
-    yield* admission(project)(Effect.gen(function*() {
+    yield* admission(project.id)(Effect.gen(function*() {
       const current = yield* recheck(project, token);
       const max = yield* limit(current, job.run.harness, job.run.maxUsdNanos, job.run.usage.costUsdNanos);
       if (job.busy || jobs.get(id) !== job || closed) return yield* new ConflictError({ message: "No resumable session" });
       const { run, config } = job;
       const next: Run = { ...run, maxUsdNanos: max, lastSeq: run.lastSeq + 1,
         status: "running", startedAt: new Date().toISOString() };
+      if (next.startedAt.slice(0, 7) !== run.startedAt.slice(0, 7)) next.monthBaseNanos = run.usage.costUsdNanos;
       delete next.completedAt;
       delete next.finalText;
       // Publish the reservation before admitting another turn for this project.
@@ -408,7 +438,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     jobs.clear();
   }));
 
-  return { start, cancel, message, trace, idle: FiberSet.awaitEmpty(pending), active: (id: string) => !!jobs.get(id)?.busy };
+  return { start, cancel, message, trace, saveProject, idle: FiberSet.awaitEmpty(pending), active: (id: string) => !!jobs.get(id)?.busy };
 });
 
 export class ControlPlane extends Context.Service<ControlPlane, Effect.Success<ReturnType<typeof makeControlPlane>>>()(

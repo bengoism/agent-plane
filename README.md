@@ -54,7 +54,7 @@ Example creation body, with optional settings after the first three fields
 ```
 
 Use a 2–49 character lowercase alphanumeric slug with optional hyphens after
-the first character. Only the slug is immutable. Use HTTPS endpoints without
+the first character. The slug cannot change. Use HTTPS endpoints without
 credentials, queries or fragments. The allowed MCP URLs, profile and optional
 `webhookUrl` are pinned by the administrator. Pass MCP bearer tokens with
 each run. Only Codex and Claude SDK accept additional MCP headers.
@@ -64,10 +64,12 @@ each run. Only Codex and Claude SDK accept additional MCP headers.
   Managed Agents also need `managedAgentId` and `managedEnvironmentId` inside
   `providerKeys` and a compatible preconfigured agent. Missing credentials
   return 422. PATCH merges provider fields. Use `null` to clear individual
-  fields, the webhook URL or the monthly budget.
+  fields, the webhook URL or the monthly budget. Changing Anthropic keys,
+  agents or environments closes idle hosted sessions under their original
+  identity. An active managed run or pending cleanup returns 409.
 - Project settings take effect without redeployment. Suspension rejects new
-  runs and follow-ups with 403. The monthly limit counts runs created during
-  the UTC month. Admission reserves each active run's ceiling and caps new
+  runs and follow-ups with 403. Spend is attributed to the UTC month when each turn starts.
+  Resuming an older run counts only the new cost. Admission reserves each active run's ceiling and caps new
   work at the remaining amount. No available balance returns 402. Actual
   usage can exceed the ceiling while a provider response is in flight.
 - The API stores only a SHA-256 digest and display prefix of the client key.
@@ -138,6 +140,7 @@ Worker → ControlCoordinator (one Durable Object, shared Fetch router)
   ├─ Hyperdrive → Postgres (RLS, run snapshots + ordered events)
   ├─ R2 → project/run/raw.ndjson.gz
   ├─ Anthropic Managed Agents API
+  ├─ Signed webhook → isolated Node relay → validated HTTPS address
   └─ authenticated POST + NDJSON ↔ per-turn Container → Codex or Claude SDK
                                       └─ loopback proxy → configured MCP
 ```
@@ -157,6 +160,11 @@ with Docker running to verify the Worker and both images locally.
 | --- | --- |
 | `studio-heavy` | standard-3 with Python, LibreOffice, Poppler, Chromium, Playwright and fonts. Use `process.env.CHROMIUM_PATH` as Playwright's executable path. Internet enabled. |
 | `light-mcp` | standard-1 with the two runners and CA certificates. Internet disabled. [HTTPS intercepts](https://developers.cloudflare.com/containers/configuration/outbound-traffic/) allow only the selected provider and this turn's MCP origins. The proxy streams image responses including base64 JPEG. |
+
+Webhook delivery uses a separate on-demand `standard-1` instance of the studio
+image in webhook-only mode. It receives signed payloads over an authenticated
+internal request and connects directly to the checked public IP using the
+original TLS hostname. Allow for cold starts in delivery latency and cost.
 
 Both images run as the unprivileged Node user. Neither adapter grants general
 shell access. Installing studio software does not expose it as an agent tool.

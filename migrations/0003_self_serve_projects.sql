@@ -12,3 +12,9 @@ ALTER TABLE projects
 GRANT INSERT, UPDATE ON projects TO agent_plane_admin;
 CREATE POLICY provision ON projects FOR INSERT TO agent_plane_admin WITH CHECK (true);
 CREATE POLICY configure ON projects FOR UPDATE TO agent_plane_admin USING (true) WITH CHECK (true);
+
+-- Usage is cumulative across turns. On the first turn of a new UTC month,
+-- retain the old total as a baseline for both spend and active reservations.
+ALTER TABLE agent_runs ADD COLUMN month_base_nanodollars bigint NOT NULL DEFAULT 0
+  CHECK (month_base_nanodollars BETWEEN 0 AND cost_nanodollars);
+CREATE INDEX runs_by_project_turn ON agent_runs(project_id, started_at);

@@ -5,7 +5,9 @@ import assert from "node:assert/strict";
 import { Effect, Fiber, Layer } from "effect";
 import { emptyUsage } from "../src/contracts/usage.ts";
 import type { NormalizedRunEvent, RunConfig } from "../src/contracts/index.ts";
-import { createContainerServer } from "../src/runner/container-server.ts";
+import { workerWebhooks } from "../src/worker/destination.ts";
+import { WebhookDispatcher } from "../src/server/dispatcher.ts";
+import { createContainerServer, relay } from "../src/runner/container-server.ts";
 import { Harness, runHarness, type HarnessAdapter } from "../src/runner/harness.ts";
 import { CloudflareContainerHarnessLayer, type ContainerBinding } from "../src/worker/container-harness.ts";
 
@@ -114,4 +116,30 @@ test("truncated NDJSON and wrong run IDs fail closed", async () => {
     assert(await Effect.runPromise(Effect.isFailure(runHarness({ config }, e => received.push(e)).pipe(Effect.provide(layer)))));
     assert.equal(received.length, 0);
   }
+});
+
+test("webhook relay gets only signed bytes and connects to the same validated IP on retries", async () => {
+  const webhook = crypto.randomUUID();
+  const target = { url: new URL("https://hooks.example.com/notify"), host: "hooks.example.com", address: "8.8.8.8" };
+  const received: string[] = [];
+  const binding: ContainerBinding = {
+    getByName: name => ({ async fetch(req) {
+      assert.equal(name, "webhook-delivery");
+      assert.equal(req.headers.get("authorization"), "Bearer " + secret);
+      const data = await req.json();
+      assert(!JSON.stringify(data).includes(webhook));
+      assert(await Effect.runPromise(Effect.isFailure(relay({ ...data, address: "127.0.0.1" }))));
+      await Effect.runPromise(relay(data, (dest, headers, body) => Effect.sync(() => {
+        assert.deepEqual(dest, target);
+        assert.equal(JSON.parse(body).runId, "sample");
+        received.push(headers["webhook-id"]!);
+      })));
+      return new Response(null, { status: received.length === 1 ? 502 : 204 });
+    } }),
+  };
+  await Effect.runPromise(WebhookDispatcher.use(dispatcher => dispatcher.deliver(target, webhook,
+    { type: "run.completed", status: "completed", runId: "sample", costUsdNanos: 0 })).pipe(
+    Effect.provide(workerWebhooks({ STUDIO_HEAVY: binding, RUNNER_SECRET: secret }))));
+  assert.equal(received.length, 2);
+  assert.equal(received[0], received[1]);
 });

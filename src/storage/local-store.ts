@@ -44,8 +44,8 @@ export class LocalStore implements ControlPlaneStore {
     return sql(() => this.db.prepare(`SELECT p.*,
         (SELECT coalesce(sum(CASE WHEN ? AND json_extract(snapshot,'$.status')='running'
            THEN max(json_extract(snapshot,'$.maxUsdNanos'),json_extract(snapshot,'$.usage.costUsdNanos'))
-           ELSE json_extract(snapshot,'$.usage.costUsdNanos') END),0) FROM runs
-         WHERE project=p.slug AND substr(json_extract(snapshot,'$.createdAt'),1,7)=strftime('%Y-%m','now')) AS spend
+           ELSE json_extract(snapshot,'$.usage.costUsdNanos') END - coalesce(json_extract(snapshot,'$.monthBaseNanos'),0)),0) FROM runs
+         WHERE project=p.slug AND substr(json_extract(snapshot,'$.startedAt'),1,7)=strftime('%Y-%m','now')) AS spend
       FROM projects p WHERE (? IS NULL OR slug=?) AND (? IS NULL OR digest=?) ORDER BY slug`)
       .all(includeReservations ? 1 : 0, slug ?? null, slug ?? null, digest ?? null, digest ?? null).map(projectRow));
   }
@@ -58,7 +58,8 @@ export class LocalStore implements ControlPlaneStore {
       const result = p.revision === 0
         ? this.db.prepare(`INSERT INTO projects(name,default_profile,digest,api_key_prefix,mcp_urls,webhook_url,
             hook,keys_enc,provider_flags,monthly_budget_nanodollars,status,id,slug)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`).run(...args)
+          SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM runs WHERE project=?)
+          ON CONFLICT DO NOTHING`).run(...args, p.slug)
         : this.db.prepare(`UPDATE projects SET name=?,default_profile=?,digest=?,api_key_prefix=?,mcp_urls=?,
             webhook_url=?,hook=?,keys_enc=?,provider_flags=?,monthly_budget_nanodollars=?,status=?,
             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),revision=revision+1 WHERE id=? AND slug=? AND revision=?`)

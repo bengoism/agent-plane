@@ -68,7 +68,7 @@ function json(status: number, data: unknown) {
 }
 
 function view(run: Run) {
-  const { traceBlobKey, ...fields } = run;
+  const { traceBlobKey, monthBaseNanos, ...fields } = run;
   const durationMs = run.durationMs + (run.status === "running" ? Math.max(0, Date.now() - Date.parse(run.startedAt)) : 0);
   const nanos = run.usage.costUsdNanos;
   return { ...fields, durationMs, costUsd: Math.floor(nanos / 1e9) + "." + String(nanos % 1e9).padStart(9, "0") };
@@ -156,7 +156,7 @@ export async function createFetchHandler(options: Options,
       ? undefined : (yield* store.projects({ digest: hash(token) }))[0];
     if (admin) {
       if ((provisioning && !options.adminToken) || !inspector(req, options, loopback)) {
-        if (ui) headers.set("www-authenticate", 'Basic realm="Inspector"');
+        if (ui || req.headers.get("x-inspector") === "1") headers.set("www-authenticate", 'Basic realm="Inspector"');
         return yield* new AuthError();
       }
       const site = req.headers.get("sec-fetch-site");
@@ -171,7 +171,7 @@ export async function createFetchHandler(options: Options,
     if (provisioning) {
       const creating = post && pathname === "/v1/projects";
       const input = creating || req.method === "PATCH" ? yield* body(req) : undefined;
-      return json(creating ? 201 : 200, yield* projectRequest(options.encryptionKey, req.method, pathname, input));
+      return json(creating ? 201 : 200, yield* projectRequest(options.encryptionKey, plane.saveProject, req.method, pathname, input));
     }
     if (get && ui) {
       const file = pathname === "/ui/app.js" ? "app.js" : pathname === "/ui/style.css" ? "style.css" :

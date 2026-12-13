@@ -452,3 +452,29 @@ test("simultaneous launches cannot both consume the last monthly allocation", as
   const { runId } = await results.find(r => r.status === 202)!.json();
   assert.equal((await call("/v1/runs/" + runId + "/cancel", alpha, {})).status, 202);
 });
+
+test("managed identity changes wait for active jobs and release idle resources under the original identity", async t => {
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const f = await setup(t, false, Effect.fnUntraced(function*(ctx: RunContext, emit: Emit) {
+    yield* ctx.onSession!("hosted", "vault");
+    started.resolve();
+    yield* Effect.promise(() => finish.promise);
+    return yield* execute(ctx, emit);
+  }));
+  const released: string[] = [];
+  f.managedAdapter.closeSession = (id, vault) => Effect.sync(() => { released.push(id + "/" + vault); });
+  const path = await f.start(managed);
+  await started.promise;
+  const change = () => fetch(f.base + "/v1/projects/alpha", {
+    method: "PATCH", headers: { authorization: "Bearer " + f.admin, "content-type": "application/json" },
+    body: JSON.stringify({ providerKeys: { managedEnvironmentId: "new_environment" } }),
+  });
+  try { assert.equal((await change()).status, 409); }
+  finally { finish.resolve(); }
+  await f.events(path);
+  assert.equal((await change()).status, 200);
+  assert.deepEqual(released, ["hosted/vault"]);
+  assert.deepEqual(await Effect.runPromise(f.store.handles()), []);
+  assert.equal((await f.call(path + "/messages", f.alpha, { text: "again" })).status, 409);
+});

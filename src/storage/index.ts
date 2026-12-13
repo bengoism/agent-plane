@@ -17,6 +17,7 @@ export interface Run {
   externalSessionId?: string;
   usage: Usage;
   maxUsdNanos: number;
+  monthBaseNanos?: number;
   traceBlobKey: string;
   errorMessage?: string;
   metadata: Record<string, unknown>;

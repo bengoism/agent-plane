@@ -16,7 +16,7 @@ const key = await Effect.runPromise(encryptionKey(env.ENCRYPTION_KEY ?? "")).cat
 const storage = LocalStoreLayer(dir);
 await Effect.runPromise(Effect.gen(function*() {
   const store = yield* ControlPlaneStore;
-  if (!(yield* store.projects()).length) {
+  if (!(yield* store.projects()).length && !(yield* store.list({ limit: 1 })).length) {
     yield* provision(key, { slug: "demo", name: "Demo", defaultProfile: "light-mcp" });
   }
 }).pipe(Effect.provide(storage), Effect.provide(NodeWebhooks)));

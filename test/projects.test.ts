@@ -2,6 +2,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { PGlite } from "@electric-sql/pglite";
@@ -178,10 +179,40 @@ async function exercise(t: TestContext, source?: Transaction | string) {
   const after = await stored();
   assert.equal(await Effect.runPromise(open(key, after.id, "webhook_secret", after.webhookSecretEnc!)), fresh.webhookSecret);
   assert.equal(await Effect.runPromise(ControlPlaneStore.use(store => store.saveProject(before)).pipe(Effect.provide(layer))), false);
+  // Start a turn just before a UTC month boundary, then resume it now.
+  const now = new Date();
+  const old = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) - 1000;
+  const rollover = await (await create({ slug: "roll-" + slug, monthlyBudgetUsd: 0.2 })).json();
+  t.mock.timers.enable({ apis: ["Date"], now: old });
+  const oldPath = "runs/" + (await (await call("runs", "POST", run, rollover.apiKey)).json()).runId;
+  await app.idle();
+  t.mock.timers.reset();
+  assert.equal((await (await call("projects/roll-" + slug)).json()).monthSpendUsd, 0);
+  assert.equal((await call(oldPath + "/messages", "POST", { text: "resume" }, rollover.apiKey)).status, 202);
+  await app.idle();
+  assert.equal((await (await call("projects/roll-" + slug)).json()).monthSpendUsd, 0.1);
   return after;
 }
 
 test("SQLite provisioning, live credentials, BYOK, suspension and UTC budget", async t => { await exercise(t); });
+
+test("SQLite cannot provision an orphaned slug from a legacy database", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "legacy-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const db = new DatabaseSync(join(dir, "plane.sqlite"));
+  try {
+    db.exec("CREATE TABLE runs(id TEXT PRIMARY KEY, project TEXT, snapshot TEXT); INSERT INTO runs VALUES ('id','demo','{}')");
+  } finally { db.close(); }
+  const key = await Effect.runPromise(encryptionKey(randomSecret().toString("hex")));
+  const app = await createFetchHandler({ encryptionKey: key, adapters: {}, adminToken: admin },
+    LocalStoreLayer(dir), NodeWebhooks, async file => file);
+  t.after(() => Effect.runPromise(app.dispose));
+  const result = await app.fetch(new Request("https://test/v1/projects", {
+    method: "POST", headers: { authorization: "Bearer " + admin, "content-type": "application/json" },
+    body: JSON.stringify({ slug: "demo", name: "Example", defaultProfile: "light-mcp" }),
+  }));
+  assert.equal(result.status, 409);
+});
 
 test("PGlite provisioning under non-owner RLS", async t => {
   const db = new PGlite();
