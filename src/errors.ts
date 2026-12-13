@@ -23,3 +23,4 @@ export class McpProxyError extends Data.TaggedError("McpProxyError") {}
 export class BudgetExceededError extends Data.TaggedError("BudgetExceededError") {}
 export class RunTimeoutError extends Data.TaggedError("RunTimeoutError") {}
 export class RunCancelledError extends Data.TaggedError("RunCancelledError") {}
+export class ProvisionError extends Data.TaggedError("ProvisionError")<{ message: string }> {}

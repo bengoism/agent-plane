@@ -9,3 +9,6 @@ dist/
 
 events.ndjson
 .agent-plane/
+
+*.env
+.wrangler.deploy.json
