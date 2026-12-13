@@ -52,7 +52,7 @@ export interface RunSummary {
   usage: Usage;
 }
 
-type Tool = { callId: string; tool: string; server?: string };
+type Tool = { callId: string; tool: string; server?: string; payload?: string };
 export type EventBody =
   | { type: "run.started"; harness: HarnessKind; model: string }
   | { type: "status"; state: "running" | "retrying" }

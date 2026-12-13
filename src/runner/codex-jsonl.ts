@@ -19,11 +19,13 @@ const envelope = z.object({
     status: z.string().optional(),
     text: z.string().optional(),
     error: z.unknown().optional(),
+    arguments: z.unknown().optional(),
+    result: z.unknown().optional(),
     changes: z.array(z.object({ path: z.string() })).optional(),
   }).optional(),
 });
 
-export function codexParser(emit: (event: EventBody) => void, finishTurn: (tokens: Tokens) => void) {
+export function codexParser(emit: (event: EventBody) => void, finishTurn: (tokens: Tokens) => void, preview?: (value: unknown) => string) {
   const starts = new Map<string, number>();
   return (line: string) => {
     const { type, usage, item, error } = envelope.parse(JSON.parse(line));
@@ -60,7 +62,9 @@ export function codexParser(emit: (event: EventBody) => void, finishTurn: (token
       case "mcp_tool_call":
       case "command_execution":
       case "web_search": {
-        const tool = { callId, tool: item.tool ?? item.type, server: item.server };
+        const value = done ? item.result : item.arguments;
+        const tool = { callId, tool: item.tool ?? item.type, server: item.server,
+          payload: value == null ? undefined : preview?.(value) };
         if (!done) {
           starts.set(callId, performance.now());
           emit({ type: "tool.started", ...tool });

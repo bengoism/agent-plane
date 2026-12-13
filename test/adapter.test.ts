@@ -173,3 +173,11 @@ test("cancellation still counts a final telemetry flush during TERM", async t =>
   assert.equal(summary.outcome, "cancelled");
   assert.equal(summary.usage.costUsdNanos, 1600000);
 });
+
+test("full masked Codex text survives beyond the preview limit", async t => {
+  const { run, events } = await fixture(t, `message("word ".repeat(1200) + "bengt_run_synthetic end");${complete}`);
+  assert.equal((await run()).outcome, "completed");
+  const event = events.find(e => e.type === "text");
+  assert(event?.type === "text" && event.text.length > 6000);
+  assert.match(event.text, /\[redacted\] end$/);
+});
