@@ -1,13 +1,12 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { DurableObjectState, Fetcher, Hyperdrive, R2Bucket, Request as WorkerRequest } from "@cloudflare/workers-types";
-import { Context, Effect, Layer, Schedule, Schema as S } from "effect";
+import { Effect, Layer, Schedule, Schema as S } from "effect";
 import { RunContract } from "../contracts/index.ts";
-import { HarnessError, WebhookDeliveryError, WebhookSsrfError } from "../errors.ts";
-import { AnthropicManagedHarnessAdapter } from "../runner/anthropic-managed-adapter.ts";
-import type { Project } from "../server/config.ts";
-import { delivery, WebhookDispatcher } from "../server/dispatcher.ts";
+import { HarnessError } from "../errors.ts";
+import { encryptionKey } from "../storage/crypto.ts";
+import { workerWebhooks } from "./destination.ts";
 import { createFetchHandler } from "../server/fetch.ts";
-import { PgStoreLayer, ProjectDirectory } from "../storage/pg-store.ts";
+import { PgStoreLayer } from "../storage/pg-store.ts";
 import { R2BlobStoreLayer } from "../storage/r2-store.ts";
 import { CloudflareContainerHarnessLayer, type Bindings, type ContainerBinding } from "./container-harness.ts";
 
@@ -17,63 +16,27 @@ interface Env extends Bindings {
   TRACES_BUCKET: R2Bucket;
   ASSETS: Fetcher;
   ADMIN_TOKEN: string;
-  PROJECT_SETTINGS: string;
+  ENCRYPTION_KEY: string;
   ANTHROPIC_API_KEY?: string;
   CODEX_API_KEY?: string;
 }
 
-const settings = S.Record(S.String, S.Struct({
-  mcpUrls: S.Array(S.String), webhookSecret: S.optionalKey(S.String),
-  agentId: S.optionalKey(S.String), environmentId: S.optionalKey(S.String),
-}));
-
-// Only the project's operator-pinned URL can receive signatures on Workers.
-const webhooks = Layer.succeed(WebhookDispatcher, {
-  destination: raw => {
-    const url = URL.parse(raw);
-    if (!url || url.protocol !== "https:" || url.username || url.password || url.hash) {
-      return Effect.fail(new WebhookSsrfError());
-    }
-    return Effect.succeed({ url, host: url.hostname, address: url.hostname });
-  },
-  deliver: delivery(({ url }, headers, body) => Effect.tryPromise({
-    try: async signal => {
-      const response = await fetch(url, { method: "POST", headers, body, signal, redirect: "error" });
-      await response.body?.cancel();
-      if (!response.ok) throw new WebhookDeliveryError();
-    },
-    catch: () => new WebhookDeliveryError(),
-  })),
-});
-
 async function initialize(env: Env) {
   if (!env.ADMIN_TOKEN || !env.RUNNER_SECRET) throw new Error("Missing secrets");
-  const config = S.decodeUnknownSync(settings)(JSON.parse(env.PROJECT_SETTINGS));
-  // PgStoreLayer retains only the directory and connection string, never a socket.
-  const context = await Effect.runPromise(Effect.scoped(Layer.build(PgStoreLayer(env.HYPERDRIVE.connectionString))));
-  const refresh = Context.get(context, ProjectDirectory).pipe(Effect.map(rows => rows.map((record): Project => {
-    const { slug, apiKeyHash, defaultProfile, webhookUrl } = record;
-    const project = Object.hasOwn(config, slug) ? config[slug] : undefined;
-    const { agentId, environmentId, webhookSecret } = project ?? {};
-    const apiKey = env.ANTHROPIC_API_KEY;
-    return {
-      slug, apiKeyHash, defaultProfile, webhookSecret, webhookUrl,
-      mcpUrls: [...project?.mcpUrls ?? []], lockDestinations: true,
-      adapters: {
-        codex: env.CODEX_API_KEY ? CloudflareContainerHarnessLayer("codex", env) : undefined,
-        "claude-sdk": apiKey ? CloudflareContainerHarnessLayer("claude-sdk", env) : undefined,
-        "anthropic-managed": apiKey && agentId && environmentId
-          ? AnthropicManagedHarnessAdapter.layer({ apiKey, agentId, environmentId }) : undefined,
-      },
-    };
-  })));
-  const projects = await Effect.runPromise(refresh);
-  const storage = Layer.merge(Layer.succeedContext(context), R2BlobStoreLayer(env.TRACES_BUCKET));
-  return createFetchHandler({ projects, adminToken: env.ADMIN_TOKEN }, storage, webhooks, async name => {
+  const key = await Effect.runPromise(encryptionKey(env.ENCRYPTION_KEY));
+  const storage = Layer.merge(PgStoreLayer(env.HYPERDRIVE.connectionString), R2BlobStoreLayer(env.TRACES_BUCKET));
+  return createFetchHandler({
+    encryptionKey: key, adminToken: env.ADMIN_TOKEN,
+    platform: { codexApiKey: env.CODEX_API_KEY, anthropicApiKey: env.ANTHROPIC_API_KEY },
+    adapters: {
+      codex: CloudflareContainerHarnessLayer("codex", env),
+      "claude-sdk": CloudflareContainerHarnessLayer("claude-sdk", env),
+    },
+  }, storage, workerWebhooks(env), async name => {
     const asset = await env.ASSETS.fetch("https://assets/" + name);
     if (!asset.ok) throw new Error("Missing asset");
     return asset.text();
-  }, refresh);
+  });
 }
 
 // One owner for in-flight fibers, recovery and follow-up history, including admin cancellation.
@@ -140,20 +103,27 @@ class RunnerContainer {
         if (container.running) await container.destroy();
         return new Response(null, { status: 204 });
       }
-      const config = S.decodeUnknownSync(RunContract)(await request.clone().json());
-      if (this.cancelled || container.running) return new Response(null, { status: 409 });
-      const codex = config.harness === "codex";
-      const key = codex ? "CODEX_API_KEY" : "ANTHROPIC_API_KEY";
-      if (this.light) {
-        const origins = [...new Set([codex ? "https://api.openai.com" : "https://api.anthropic.com",
-          ...config.mcpServers.map(s => new URL(s.url).origin)])];
-        const handler = (this.state.exports as Exports).LightEgress({ props: { origins } });
-        for (const origin of origins) await container.interceptOutboundHttps(new URL(origin).hostname, handler);
+      if (path === "/internal/webhook" && !this.light) {
+        // A separate named instance, isolated from every run. Only signed bytes
+        // enter this container, never the webhook signing key or provider keys.
+        if (!container.running) container.start({ image: container.images.base!, enableInternet: true,
+          instance: "standard-1", env: { RUNNER_SECRET: this.env.RUNNER_SECRET, WEBHOOK_ONLY: "1" } });
+      } else {
+        const config = S.decodeUnknownSync(RunContract)(await request.clone().json());
+        if (this.cancelled || container.running) return new Response(null, { status: 409 });
+        const codex = config.harness === "codex";
+        if (!request.headers.get("x-provider-api-key")) return new Response(null, { status: 422 });
+        if (this.light) {
+          const origins = [...new Set([codex ? "https://api.openai.com" : "https://api.anthropic.com",
+            ...config.mcpServers.map(s => new URL(s.url).origin)])];
+          const handler = (this.state.exports as Exports).LightEgress({ props: { origins } });
+          for (const origin of origins) await container.interceptOutboundHttps(new URL(origin).hostname, handler);
+        }
+        if (this.cancelled) return new Response(null, { status: 409 });
+        container.start({ image: container.images.base!, enableInternet: !this.light,
+          instance: this.light ? "standard-1" : "standard-3",
+          env: { RUNNER_SECRET: this.env.RUNNER_SECRET } });
       }
-      if (this.cancelled) return new Response(null, { status: 409 });
-      container.start({ image: container.images.base!, enableInternet: !this.light,
-        instance: this.light ? "standard-1" : "standard-3",
-        env: { RUNNER_SECRET: this.env.RUNNER_SECRET, [key]: this.env[key]! } });
       await container.setInactivityTimeout(30000);
       const probe = Effect.tryPromise({
         try: async signal => {
@@ -170,7 +140,7 @@ class RunnerContainer {
       this.ready = true;
       return await forward();
     } catch {
-      if (container.running) await container.destroy().catch(() => {});
+      if (path !== "/internal/webhook" && container.running) await container.destroy().catch(() => {});
       return new Response(null, { status: 502 });
     }
   }

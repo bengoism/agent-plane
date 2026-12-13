@@ -17,6 +17,7 @@ export interface Run {
   externalSessionId?: string;
   usage: Usage;
   maxUsdNanos: number;
+  monthBaseNanos?: number;
   traceBlobKey: string;
   errorMessage?: string;
   metadata: Record<string, unknown>;
@@ -41,9 +42,35 @@ type Stored<A> = Effect.Effect<A, StorageError>;
 export const ControlPlaneStore = Context.Service<ControlPlaneStore>("agent-plane/ControlPlaneStore");
 export const TraceBlobStore = Context.Service<TraceBlobStore>("agent-plane/TraceBlobStore");
 
+export interface ProjectRecord {
+  id: string;
+  slug: string;
+  name: string;
+  status: "active" | "suspended";
+  defaultProfile: ContainerProfile;
+  apiKeyHash: Buffer;
+  apiKeyPrefix: string;
+  mcpUrls: readonly string[];
+  webhookUrl: string | null;
+  webhookSecretEnc: Buffer | null;
+  providerKeysEnc: Buffer | null;
+  providers: { codexByok: boolean; anthropicByok: boolean; anthropicManaged: boolean };
+  monthlyBudgetNanos: number | null;
+  monthSpendNanos: number;
+  createdAt: string;
+  updatedAt: string;
+  revision: number;
+}
+
+// Only admission counts outstanding run ceilings against the available balance.
+export type ProjectFilter = { slug?: string; digest?: Buffer; includeReservations?: boolean };
+
 export interface ControlPlaneStore {
+  projects(filter?: ProjectFilter): Stored<ProjectRecord[]>;
+  // Revision 0 inserts, subsequent writes compare and advance the revision.
+  saveProject(record: ProjectRecord): Stored<boolean>;
   saveHandle(handle: CleanupHandle, project: string): Stored<void>;
-  handles(): Stored<CleanupHandle[]>;
+  handles(project?: string): Stored<CleanupHandle[]>;
   removeHandle(id: string, project?: string): Stored<void>;
   create(run: Run): Stored<void>;
   get(id: string, project?: string): Stored<Run | undefined>;

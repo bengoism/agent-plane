@@ -1,4 +1,4 @@
-import { delivery, WebhookDispatcher } from "./dispatcher.ts";
+import { delivery, WebhookDispatcher, type Target } from "./dispatcher.ts";
 import { lookup } from "node:dns/promises";
 import * as http from "node:http";
 import * as https from "node:https";
@@ -38,7 +38,7 @@ export const destination = Effect.fnUntraced(function*(raw: string, allowLocal =
 });
 
 export { retryPolicy } from "./dispatcher.ts";
-export const deliver = delivery(({ url, host, address }, headers, body) =>
+export const sendPinned = ({ url, host, address }: Target, headers: Record<string, string>, body: string) =>
   Effect.callback<void, WebhookDeliveryError>((resume, signal) => {
     const failed = Effect.fail(new WebhookDeliveryError());
     try {
@@ -58,6 +58,7 @@ export const deliver = delivery(({ url, host, address }, headers, body) =>
     } catch {
       resume(failed);
     }
-  }));
+  });
 
+export const deliver = delivery(sendPinned);
 export const NodeWebhooks = Layer.succeed(WebhookDispatcher, { destination, deliver });

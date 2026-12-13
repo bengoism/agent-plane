@@ -33,7 +33,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       return yield* new ValidationError({ message: "Invalid request" });
     }
     const secrets = mcpServers.flatMap(s => [s.bearerToken, ...Object.values(s.headers ?? {})]);
-    secrets.push(process.env.CODEX_API_KEY ?? "", ...ctx.secrets ?? []);
+    secrets.push(ctx.apiKey ?? process.env.CODEX_API_KEY ?? "", ...ctx.secrets ?? []);
     const start = performance.now();
     const stopped = yield* Deferred.make<never, HarnessError | BudgetExceededError>();
     let seq = 0;
@@ -85,7 +85,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       );
       // Reuse only the CLI login. No user config, project files or inherited MCP env.
       const login = resolve(process.env.CODEX_HOME ?? join(homedir(), ".codex"), "auth.json");
-      yield* io(() => symlink(login, join(home, "auth.json")));
+      if (!ctx.apiKey && !process.env.CODEX_API_KEY) yield* io(() => symlink(login, join(home, "auth.json")));
       const meter = yield* startMeter(delta => {
         if (!turn || turn.inputTokens > 272_000) update(addUsage(model, usage, delta));
       }, () => stop("failed"));
@@ -116,7 +116,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       yield* execute(executable, [...args, "-"], home, prompt, Scope.close(proxies, Exit.void), line => {
         if (ctx.trace) ctx.trace(redact(JSON.parse(line), secrets));
         parse(line);
-      });
+      }, ctx.apiKey);
       if (!turn || turn.inputTokens !== usage.inputTokens || turn.outputTokens !== usage.outputTokens ||
           turn.cachedInputTokens !== usage.cachedInputTokens || turn.cacheWriteInputTokens !== usage.cacheWriteInputTokens) {
         return yield* new HarnessError();

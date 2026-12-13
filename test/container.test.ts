@@ -5,7 +5,9 @@ import assert from "node:assert/strict";
 import { Effect, Fiber, Layer } from "effect";
 import { emptyUsage } from "../src/contracts/usage.ts";
 import type { NormalizedRunEvent, RunConfig } from "../src/contracts/index.ts";
-import { createContainerServer } from "../src/runner/container-server.ts";
+import { workerWebhooks } from "../src/worker/destination.ts";
+import { WebhookDispatcher } from "../src/server/dispatcher.ts";
+import { createContainerServer, relay } from "../src/runner/container-server.ts";
 import { Harness, runHarness, type HarnessAdapter } from "../src/runner/harness.ts";
 import { CloudflareContainerHarnessLayer, type ContainerBinding } from "../src/worker/container-harness.ts";
 
@@ -61,10 +63,13 @@ test("internal runner authenticates both POST routes and cancels a partially rec
 });
 
 test("Worker selects both profiles and consumes normalized NDJSON plus masked trace frames", async t => {
+  const apiKey = crypto.randomUUID();
   const { env, paths } = await setup(t, (ctx, emit) => Effect.sync(() => {
+    assert(ctx.apiKey === apiKey);
+    assert(!JSON.stringify(ctx.config).includes(apiKey));
     const { runId } = ctx.config;
     const summary = { runId, durationMs: 10, outcome: "completed" as const, usage: emptyUsage() };
-    ctx.trace?.({ foo: secret });
+    ctx.trace?.({ foo: secret, nested: apiKey });
     emit({ runId, type: "text", text: "åäö", ts: "", seq: 1 });
     emit({ ...summary, type: "run.completed", ts: "", seq: 2 });
     return summary;
@@ -72,11 +77,11 @@ test("Worker selects both profiles and consumes normalized NDJSON plus masked tr
   for (const harness of ["codex", "claude-sdk"] as const) {
     const events: NormalizedRunEvent[] = [], trace: unknown[] = [];
     const body = harness === "codex" ? config : { ...config, harness, model: "claude-sonnet-5-5", containerProfile: "light-mcp" as const };
-    const summary = await Effect.runPromise(runHarness({ config: body, trace: v => trace.push(v) }, e => events.push(e))
+    const summary = await Effect.runPromise(runHarness({ config: body, apiKey, trace: v => trace.push(v) }, e => events.push(e))
       .pipe(Effect.provide(CloudflareContainerHarnessLayer(harness, env))));
     assert.equal(summary.outcome, "completed");
     assert.equal(events[0]?.type === "text" && events[0].text, "åäö");
-    assert.deepEqual(trace, [{ foo: "[redacted]" }]);
+    assert.deepEqual(trace, [{ foo: "[redacted]", nested: "[redacted]" }]);
   }
   assert.deepEqual(paths, ["studio/internal/runs", "light/internal/runs"]);
 });
@@ -111,4 +116,30 @@ test("truncated NDJSON and wrong run IDs fail closed", async () => {
     assert(await Effect.runPromise(Effect.isFailure(runHarness({ config }, e => received.push(e)).pipe(Effect.provide(layer)))));
     assert.equal(received.length, 0);
   }
+});
+
+test("webhook relay gets only signed bytes and connects to the same validated IP on retries", async () => {
+  const webhook = crypto.randomUUID();
+  const target = { url: new URL("https://hooks.example.com/notify"), host: "hooks.example.com", address: "8.8.8.8" };
+  const received: string[] = [];
+  const binding: ContainerBinding = {
+    getByName: name => ({ async fetch(req) {
+      assert.equal(name, "webhook-delivery");
+      assert.equal(req.headers.get("authorization"), "Bearer " + secret);
+      const data = await req.json();
+      assert(!JSON.stringify(data).includes(webhook));
+      assert(await Effect.runPromise(Effect.isFailure(relay({ ...data, address: "127.0.0.1" }))));
+      await Effect.runPromise(relay(data, (dest, headers, body) => Effect.sync(() => {
+        assert.deepEqual(dest, target);
+        assert.equal(JSON.parse(body).runId, "sample");
+        received.push(headers["webhook-id"]!);
+      })));
+      return new Response(null, { status: received.length === 1 ? 502 : 204 });
+    } }),
+  };
+  await Effect.runPromise(WebhookDispatcher.use(dispatcher => dispatcher.deliver(target, webhook,
+    { type: "run.completed", status: "completed", runId: "sample", costUsdNanos: 0 })).pipe(
+    Effect.provide(workerWebhooks({ STUDIO_HEAVY: binding, RUNNER_SECRET: secret }))));
+  assert.equal(received.length, 2);
+  assert.equal(received[0], received[1]);
 });

@@ -25,7 +25,7 @@ const terminate = Effect.fnUntraced(function*(pid: number) {
 
 export const execute = Effect.fnUntraced(function*(
   executable: string, args: string[], cwd: string, prompt: string,
-  revoke: Effect.Effect<void>, parse: (line: string) => void,
+  revoke: Effect.Effect<void>, parse: (line: string) => void, apiKey?: string,
 ) {
   const exited = yield* Deferred.make<void, HarnessError>();
   const closed = yield* Deferred.make<void>();
@@ -41,7 +41,7 @@ export const execute = Effect.fnUntraced(function*(
         try: () => {
           const child = spawn(executable, args, {
             cwd, detached: true,
-            env: { PATH: process.env.PATH, CODEX_API_KEY: process.env.CODEX_API_KEY,
+            env: { PATH: process.env.PATH, CODEX_API_KEY: apiKey ?? process.env.CODEX_API_KEY,
               SSL_CERT_FILE: process.env.NODE_EXTRA_CA_CERTS, HOME: cwd, CODEX_HOME: cwd, OTEL_BLRP_SCHEDULE_DELAY: "50" },
             stdio: ["pipe", "pipe", "ignore"],
           });

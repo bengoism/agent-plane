@@ -24,11 +24,13 @@ const result = { type: "result", subtype: "success", usage, result: "done", mode
 
 test("SDK bills repeated assistant IDs once and includes mixed-model subagents, cache reads and hourly writes", async () => {
   const events: NormalizedRunEvent[] = [], trace: unknown[] = [];
+  const apiKey = crypto.randomUUID();
   let closed = false, home = "", url = "";
   const query: QueryFactory = ({ options }) => {
     home = options.cwd!;
     url = (options.mcpServers!.books as { url: string }).url;
     assert.equal(options.maxBudgetUsd, 1);
+    assert(options.env?.ANTHROPIC_API_KEY === apiKey);
     assert(!JSON.stringify(options).includes(token));
     return {
       async *[Symbol.asyncIterator]() {
@@ -38,12 +40,12 @@ test("SDK bills repeated assistant IDs once and includes mixed-model subagents, 
           usage: { input_tokens: 1, output_tokens: 1 }, content: [] } };
         yield { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "one",
           content: [{ type: "image", data: "hidden" }] }] } };
-        yield result;
+        yield { ...result, result: apiKey };
       },
       close() { closed = options.abortController!.signal.aborted; },
     };
   };
-  const summary = await Effect.runPromise(runHarness({ config, trace: v => trace.push(v) }, e => events.push(e))
+  const summary = await Effect.runPromise(runHarness({ config, apiKey, trace: v => trace.push(v) }, e => events.push(e))
     .pipe(Effect.provide(ClaudeSdkHarnessLayer(query))));
   assert.equal(summary.outcome, "completed");
   assert.deepEqual(summary.usage, { inputTokens: 16, outputTokens: 4, cachedInputTokens: 2,
@@ -52,6 +54,7 @@ test("SDK bills repeated assistant IDs once and includes mixed-model subagents, 
   for (const type of ["thought", "text", "tool.started", "tool.completed", "subagent.started", "subagent.completed",
     "usage", "run.completed"]) assert(events.some(e => e.type === type));
   assert(!JSON.stringify([trace, events]).includes(token));
+  assert(!JSON.stringify([trace, events]).includes(apiKey));
   assert.doesNotMatch(JSON.stringify([trace, events]), /hidden/);
   assert.match(url, /^http:\/\/127\.0\.0\.1:/);
   assert(closed && !existsSync(home));

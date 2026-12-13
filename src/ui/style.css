@@ -78,3 +78,37 @@ pre { background: #f4f7f7; padding: 12px; }
   .row .metric:last-of-type { grid-column: span 2; }
 }
 .context span + span:not(.status)::before { content: "·"; margin-right: 12px; }
+nav a[aria-current] { box-shadow: 0 3px var(--green); padding-block: 8px; }
+.primary { background: var(--green); color: white; border-color: var(--green); }
+.secondary { color: var(--green); font-weight: 550; font-size: 14px; }
+.secondary:hover { background: #edf6f2; }
+.active { background: #e2f5eb; color: #126344; }
+.suspended { background: #fff0e8; color: #9c3e13; }
+.project { display: flex; flex-direction: column; padding: 22px; gap: 16px; }
+.project .heading { margin: 0; gap: 12px; }
+.project .context { margin-top: -10px; }
+.project progress { width: 100%; flex: none; margin-top: -10px; }
+.project .metric strong { white-space: pre-line; font-weight: 550; }
+.providers { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding-block: 14px; border-block: 1px solid var(--line); }
+.actions, .credential { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: auto; }
+.actions button { margin: 0; }
+dialog { color: inherit; max-width: min(94vw, 600px); width: 100%; border: 0; border-radius: 14px; padding: 24px; }
+dialog::backdrop { background: #10242475; }
+dialog form { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 20px; }
+.wide { grid-column: 1 / -1; }
+dialog h3 { margin: 6px 0 0; }
+dialog .actions { justify-content: flex-end; }
+textarea { width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 6px; font: 16px system-ui; margin-top: 6px; resize: vertical; }
+input[type=checkbox] { display: inline-block; vertical-align: middle; width: 16px; height: 16px; margin: 8px 4px 8px 0; }
+.error { color: #a42b24; }
+.error:empty { display: none; }
+.credential { background: #f4f7f7; border-radius: 8px; padding: 12px; margin: 4px 0 20px; }
+.credential code { flex: 1; user-select: all; }
+@media (max-width: 740px) {
+  nav span { display: none; }
+  .brand { margin-right: auto; }
+  dialog form { grid-template-columns: 1fr; }
+  .project, dialog { padding: 16px; }
+  .project .actions button { flex: 1 1 auto; }
+  .providers { font-size: 14px; }
+}

@@ -25,7 +25,8 @@ export const CloudflareContainerHarnessLayer = (kind: "codex" | "claude-sdk", en
       const target = namespace.getByName(runId + "-" + crypto.randomUUID());
       const post = (path: string, signal: AbortSignal, body?: string) =>
         target.fetch(new Request("https://runner/internal/runs" + path, { method: "POST", signal, body,
-          headers: { authorization: "Bearer " + env.RUNNER_SECRET, "content-type": "application/json" } }));
+          headers: { authorization: "Bearer " + env.RUNNER_SECRET, "content-type": "application/json",
+            ...(body && ctx.apiKey ? { "x-provider-api-key": ctx.apiKey } : {}) } }));
       let completed = false;
       const cancel = Effect.tryPromise({
         try: async signal => {

@@ -1,9 +1,8 @@
 **
 !package.json
 !package-lock.json
-!src/
-!src/runner/
 !src/runner/*.ts
-!src/contracts/
 !src/contracts/*.ts
 !src/errors.ts
+!src/server/dispatcher.ts
+!src/server/webhooks.ts

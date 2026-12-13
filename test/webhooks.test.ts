@@ -72,7 +72,7 @@ test("redaction matches overlapping credentials on original input with bounded o
   assert.equal(mask("e", Array(20).fill("e")), "[redacted]");
   assert.equal(mask("sk-Bearer secret-value", []), "[redacted]");
   assert.equal(mask("abcd", ["abc", "bcd"]), "[redacted]");
-  assert.doesNotMatch(mask("bengt_run_sensitive Bearer private", ["e", "bengt"]), /sensitive|private/);
+  assert.doesNotMatch(mask("alpha_run_sensitive Bearer private", ["e", "alpha"]), /sensitive|private/);
   assert.equal(mask("e".repeat(5000), ["e"]), "[redacted]");
 });
 

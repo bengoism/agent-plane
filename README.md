@@ -12,52 +12,89 @@ Use Linux and Node 22.18+ with one server process per data directory.
 npm ci
 npm run typecheck
 npm test
+# Use a private secret store to keep these stable across restarts.
+export ADMIN_TOKEN="$(openssl rand -hex 32)"
+export ENCRYPTION_KEY="$(openssl rand -base64 32)"
 npm run dev
 ```
 
-Open [Run Inspector](http://127.0.0.1:8787/ui). No database, build step or model
-credentials are needed to start it. The offline tests use simulated providers.
-SQLite and gzipped traces live in `.agent-plane/` by default. Override with
-`AGENT_PLANE_DIR` and set `PORT` to change the loopback port.
+Open [Run Inspector](http://127.0.0.1:8787/ui) with Basic auth, user `admin`
+and `ADMIN_TOKEN` as password. Keep this token private. It grants access to
+every project and run. The server binds to loopback and uses SQLite and gzipped
+traces under `.agent-plane/`. Override the directory with `AGENT_PLANE_DIR`
+and the port with `PORT`. Tests use simulated providers.
 
-- Set distinct, high-entropy `BENGT_API_KEY` and `ZAGA_API_KEY` values in the
-  server environment to enable each client. An unset key disables client access.
-  Send `Authorization: Bearer <project key>`. The server compares SHA-256 digests.
-- The global inspector trusts loopback clients with an exact local Host by
-  default. Keep it off shared machines and reverse proxies. Set
-  `AGENT_PLANE_ADMIN_TOKEN` to require browser Basic auth (user `admin`, token
-  as password) or a separate Bearer token on `/v1/admin/*`. These routes mirror
-  run reads, evals and cancellation. The UI uses same-origin admin endpoints.
-- Configure trusted HTTPS MCP targets as exact comma-separated URLs in
-  `BENGT_MCP_URLS` or `ZAGA_MCP_URLS`. Pass fresh credentials with each new run.
-  Managed MCP uses static bearer credentials in a per-run vault. Its preconfigured
-  agent must have compatible toolsets. Codex and Claude SDK accept extra MCP headers through a loopback proxy.
-- For Managed Agents set `ANTHROPIC_API_KEY` plus `BENGT_AGENT_ID` and
-  `BENGT_ENVIRONMENT_ID` or their `ZAGA_` equivalents. Use
-  `anthropic-managed` with `claude-opus-5-5`. Provision the agent and environment
-  separately. For `claude-sdk`, set `ANTHROPIC_API_KEY` and choose
-  `claude-opus-5-5` or `claude-sonnet-5-5`. For Codex use `CODEX_API_KEY`
-  or the file-backed login described below.
-- Optional per-project settings include `BENGT_WEBHOOK_URL` and
-  `BENGT_WEBHOOK_SECRET` (or `ZAGA_` equivalents). Use a Standard Webhooks
-  `whsec_` base64 key or a raw shared secret. A run can override the HTTPS URL.
-  Every delivery signs `id.timestamp.rawBody` with HMAC-SHA256. Verify
-  `webhook-signature`, timestamp freshness and deduplicate by `webhook-id`.
-  Delivery makes up to three attempts with a three-second timeout each.
-  Notifications carry the run ID, status and cost for `budget.warning`,
-  `budget.exceeded`, `run.failed` or `run.completed` (including stops).
-  Pull the run for authoritative state. There is no durable delivery queue.
+### Provision a project
 
-### Project API
+Choose **Projects → New project** or use the admin API below. The local server
+creates a demo on an empty database. Rotate its API key and webhook secret to
+use it. Save new credentials directly in the client's secret store. Creation and
+rotation show them once. Losing the 32-byte encryption key (64 hex characters or
+standard padded base64) makes encrypted project secrets unreadable.
+
+| Admin request with `Authorization: Bearer <ADMIN_TOKEN>` | Result |
+| --- | --- |
+| `GET /v1/projects` | `{projects: [...]}` with masked settings, provider flags and UTC monthly spend. |
+| `GET /v1/projects/:slug` | One masked project. |
+| `POST /v1/projects` | 201 with `{project, apiKey, webhookSecret}`. Duplicates return 409. |
+| `PATCH /v1/projects/:slug` | Updated view. Set `status` to `active` or `suspended`. |
+| `POST /v1/projects/:slug/rotate-key` | `{apiKey, apiKeyPrefix}`. The old key immediately loses access. |
+| `POST /v1/projects/:slug/rotate-webhook-secret` | `{webhookSecret}` for new notifications. |
+
+Example creation body, with optional settings after the first three fields
+
+```json
+{
+  "slug": "alpha",
+  "name": "Alpha",
+  "defaultProfile": "light-mcp",
+  "monthlyBudgetUsd": 25,
+  "mcpUrls": ["https://tools.example.com/mcp"]
+}
+```
+
+Use a 2–49 character lowercase alphanumeric slug with optional hyphens after
+the first character. The slug cannot change. Use HTTPS endpoints without
+credentials, queries or fragments. The allowed MCP URLs, profile and optional
+`webhookUrl` are pinned by the administrator. Pass MCP bearer tokens with
+each run. Only Codex and Claude SDK accept additional MCP headers.
+
+- Set `providerKeys.codexApiKey` or `providerKeys.anthropicApiKey` for BYOK.
+  Optional platform defaults are `CODEX_API_KEY` and `ANTHROPIC_API_KEY`.
+  Managed Agents also need `managedAgentId` and `managedEnvironmentId` inside
+  `providerKeys` and a compatible preconfigured agent. Missing credentials
+  return 422. PATCH merges provider fields. Use `null` to clear individual
+  fields, the webhook URL or the monthly budget. Changing Anthropic keys,
+  agents or environments closes idle hosted sessions under their original
+  identity. An active managed run or pending cleanup returns 409.
+- Project settings take effect without redeployment. Suspension rejects new
+  runs and follow-ups with 403. Spend is attributed to the UTC month when each turn starts.
+  Resuming an older run counts only the new cost. Admission reserves each active run's ceiling and caps new
+  work at the remaining amount. No available balance returns 402. Actual
+  usage can exceed the ceiling while a provider response is in flight.
+- The API stores only a SHA-256 digest and display prefix of the client key.
+  Webhook secrets and provider credentials use AES-256-GCM bound to the project
+  ID and field. Never put credentials into names, URLs, prompts or metadata.
+- Verify Standard Webhooks signatures over `id.timestamp.rawBody` with
+  HMAC-SHA256 using the base64-decoded portion after `whsec_`. Check timestamp
+  freshness and deduplicate by `webhook-id`. Delivery makes up to three
+  three-second attempts. Notifications cover `budget.warning`, `budget.exceeded`,
+  `run.failed` and `run.completed` (including stops). Pull the run for authoritative
+  state. There is no durable delivery queue.
+
+### Run API
+
+Send the project API key as a Bearer token. Admin routes under `/v1/admin/`
+mirror run reads, evals and cancellation with the separate admin token.
 
 This example starts a **billable** run on a configured server.
 
 ```sh
 curl -sS http://127.0.0.1:8787/v1/runs \
-  -H "Authorization: Bearer $BENGT_API_KEY" \
+  -H "Authorization: Bearer $PROJECT_API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{
-    "harness":"codex","model":"gpt-6.3-astra","profile":"studio-heavy",
+    "harness":"codex","model":"gpt-6.3-astra",
     "prompt":"Reply only OK.","mcpServers":[],
     "budget":{"maxUsd":0.50,"softWarnUsd":0.40,"timeoutMs":45000},
     "evalGroupId":"brief-42","metadata":{"format":"test"}
@@ -100,15 +137,16 @@ turn and flush at completion. A crash can lose that turn's raw trace.
 
 ```text
 Worker → ControlCoordinator (one Durable Object, shared Fetch router)
-  ├─ Hyperdrive → Supabase Postgres (RLS, run snapshots + ordered events)
+  ├─ Hyperdrive → Postgres (RLS, run snapshots + ordered events)
   ├─ R2 → project/run/raw.ndjson.gz
   ├─ Anthropic Managed Agents API
+  ├─ Signed webhook → isolated Node relay → validated HTTPS address
   └─ authenticated POST + NDJSON ↔ per-turn Container → Codex or Claude SDK
                                       └─ loopback proxy → configured MCP
 ```
 
-Follow the [deploy checklist](docs/deploy.md) for Supabase bootstrap, Cloudflare
-bindings, GitHub Actions and Bengt. Keep the database private. Only the migration
+Follow the [deploy checklist](docs/deploy.md) for PostgreSQL bootstrap, Cloudflare
+bindings, GitHub Actions and provisioning. Keep the database private. Only the migration
 owner runs `npm run db:migrate` and `npm run db:status`. Hyperdrive uses a separate
 non-owner login with transaction-local role selection and a bound `app.project_id`.
 Admin scope handles project lookup, cross-project inspection and recovery.
@@ -122,6 +160,11 @@ with Docker running to verify the Worker and both images locally.
 | --- | --- |
 | `studio-heavy` | standard-3 with Python, LibreOffice, Poppler, Chromium, Playwright and fonts. Use `process.env.CHROMIUM_PATH` as Playwright's executable path. Internet enabled. |
 | `light-mcp` | standard-1 with the two runners and CA certificates. Internet disabled. [HTTPS intercepts](https://developers.cloudflare.com/containers/configuration/outbound-traffic/) allow only the selected provider and this turn's MCP origins. The proxy streams image responses including base64 JPEG. |
+
+Webhook delivery uses a separate on-demand `standard-1` instance of the studio
+image in webhook-only mode. It receives signed payloads over an authenticated
+internal request and connects directly to the checked public IP using the
+original TLS hostname. Allow for cold starts in delivery latency and cost.
 
 Both images run as the unprivileged Node user. Neither adapter grants general
 shell access. Installing studio software does not expose it as an agent tool.
@@ -138,8 +181,8 @@ and provider credentials in staging before routing production traffic.
 
 ## Standalone Node runner
 
-For live Codex use, install Codex CLI 0.177.3 and configure its credentials. The runner
-links only the existing Codex login into a temporary home. It runs one ephemeral turn
+For live Codex use, install Codex CLI 0.177.3 and configure its credentials. When no API key is set, the standalone runner
+links the existing Codex login into a temporary home. It runs one ephemeral turn
 in an empty directory with a read-only sandbox, shell, plugins, apps and subagents disabled.
 
 ```sh

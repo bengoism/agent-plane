@@ -12,7 +12,9 @@ import { hash } from "../src/server/config.ts";
 import { createFetchHandler } from "../src/server/fetch.ts";
 import { NodeWebhooks } from "../src/server/webhooks.ts";
 import { migrate, type MigrationDatabase } from "../src/storage/migrate.ts";
-import { PgStoreLayer, ProjectDirectory, type Transaction } from "../src/storage/pg-store.ts";
+import { ControlPlaneStore } from "../src/storage/index.ts";
+import { encryptionKey, open } from "../src/storage/crypto.ts";
+import { PgStoreLayer, type Transaction } from "../src/storage/pg-store.ts";
 import { R2BlobStoreLayer } from "../src/storage/r2-store.ts";
 
 async function setup(t: TestContext) {
@@ -55,23 +57,23 @@ test("migrate sorts files, rolls back the batch and ledger, skips repeats and re
 
 test("bootstrap reuses private credentials, hashes raw bytes and authenticates through PgStoreLayer and Fetch", async t => {
   const { db, database, out } = await setup(t);
-  const run = (force = false, projects?: string[]) => Effect.runPromise(bootstrap(database, { out, force, projects }));
+  const run = (force = false, projects = ["alpha:studio-heavy,beta:light-mcp"]) => Effect.runPromise(bootstrap(database, { out, force, projects }));
   await run();
   assert.equal((await stat(out)).mode & 0o777, 0o600);
   const file = await readFile(out, "utf8");
   const env = parseEnv(file);
-  assert(/^ap_proj_[0-9a-f]{64}$/.test(env.BENGT_API_KEY!));
-  assert(env.BENGT_API_KEY !== env.ZAGA_API_KEY);
-  assert(JSON.parse(env.PROJECT_SETTINGS!).bengt.webhookSecret === env.BENGT_WEBHOOK_SECRET);
+  assert(/^ap_live_[0-9a-f]{64}$/.test(env.PROJECT_ALPHA_API_KEY!));
+  assert(env.PROJECT_ALPHA_API_KEY !== env.PROJECT_BETA_API_KEY);
+  const key = await Effect.runPromise(encryptionKey(env.ENCRYPTION_KEY!));
   await assert.rejects(run(), /Output exists/);
   await run(true);
   assert(file === await readFile(out, "utf8"));
   assert.deepEqual((await db.query("SELECT slug, default_profile, octet_length(api_key_hash) AS bytes FROM projects ORDER BY slug")).rows,
-    [{ slug: "bengt", default_profile: "studio-heavy", bytes: 32 }, { slug: "zaga", default_profile: "light-mcp", bytes: 32 }]);
+    [{ slug: "alpha", default_profile: "studio-heavy", bytes: 32 }, { slug: "beta", default_profile: "light-mcp", bytes: 32 }]);
   await run(true, ["third:light-mcp"]);
   const updated = parseEnv(await readFile(out, "utf8"));
-  assert(updated.BENGT_API_KEY === env.BENGT_API_KEY && updated.THIRD_API_KEY);
-  assert.equal(Object.keys(JSON.parse(updated.PROJECT_SETTINGS!)).length, 3);
+  assert(updated.PROJECT_ALPHA_API_KEY === env.PROJECT_ALPHA_API_KEY && updated.PROJECT_THIRD_API_KEY);
+  assert.equal(updated.ENCRYPTION_KEY, env.ENCRYPTION_KEY);
 
   await db.exec("SET SESSION AUTHORIZATION plane_backend");
   const transact: Transaction = work => Effect.tryPromise({
@@ -79,16 +81,16 @@ test("bootstrap reuses private credentials, hashes raw bytes and authenticates t
     catch: () => new StorageError(),
   });
   const context = await Effect.runPromise(Effect.scoped(Layer.build(PgStoreLayer(transact))));
-  const rows = await Effect.runPromise(Context.get(context, ProjectDirectory));
-  assert(rows[0]!.apiKeyHash.equals(hash(env.BENGT_API_KEY!)));
-  const projects = rows.map(row => ({ ...row, adapters: {} }));
+  const rows = await Effect.runPromise(Context.get(context, ControlPlaneStore).projects());
+  assert(rows[0]!.apiKeyHash.equals(hash(env.PROJECT_ALPHA_API_KEY!)));
+  assert.equal(await Effect.runPromise(open(key, rows[0]!.id, "webhook_secret", rows[0]!.webhookSecretEnc!)), env.PROJECT_ALPHA_WEBHOOK_SECRET);
   const r2 = R2BlobStoreLayer({ async put() {}, async delete() {}, async get() { return null; } });
-  const app = await createFetchHandler({ projects, adminToken: env.ADMIN_TOKEN },
+  const app = await createFetchHandler({ encryptionKey: key, adapters: {}, adminToken: env.ADMIN_TOKEN },
     Layer.merge(Layer.succeedContext(context), r2), NodeWebhooks, async file => file);
   t.after(() => Effect.runPromise(app.dispose));
   const get = (key: string) => app.fetch(new Request("https://test/v1/runs", { headers: { authorization: "Bearer " + key } }));
-  assert.equal((await get(env.BENGT_API_KEY!)).status, 200);
-  assert.equal((await get(env.ZAGA_API_KEY!)).status, 200);
+  assert.equal((await get(env.PROJECT_ALPHA_API_KEY!)).status, 200);
+  assert.equal((await get(env.PROJECT_BETA_API_KEY!)).status, 200);
   assert.equal((await get("invalid")).status, 401);
 });
 
@@ -98,12 +100,14 @@ test("bootstrap isolates SQL metacharacters, rejects symlinks and rolls back uns
   const run = (force = false) => Effect.runPromise(bootstrap(database, { out, force, password }));
   await run();
   assert(parseEnv(await readFile(out, "utf8")).PLANE_BACKEND_PASSWORD === password);
+  assert.equal((await db.query("SELECT * FROM projects")).rows.length, 0);
+  await Effect.runPromise(bootstrap(database, { out, force: true, projects: ["alpha:light-mcp,beta:studio-heavy"] }));
   assert.deepEqual((await db.query("SELECT rolcanlogin, rolinherit, rolbypassrls FROM pg_roles WHERE rolname='plane_backend'")).rows,
     [{ rolcanlogin: true, rolinherit: false, rolbypassrls: false }]);
   const alias = join(dir, "alias");
   await symlink(out, alias);
   await assert.rejects(Effect.runPromise(bootstrap(database, { out: alias, force: true })), /0600/);
-  await assert.rejects(Effect.runPromise(bootstrap(database, { out: join(dir, "other"), password })), /key differs/);
+  await assert.rejects(Effect.runPromise(bootstrap(database, { out: join(dir, "other"), password })), /original bootstrap file/);
   await db.exec("GRANT agent_plane_admin TO plane_backend WITH INHERIT TRUE");
   await assert.rejects(run(true), /unsafe backend role memberships/);
   await db.exec("ALTER ROLE plane_backend BYPASSRLS");

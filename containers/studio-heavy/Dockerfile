@@ -14,5 +14,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV NODE_PATH=/usr/local/lib/node_modules CHROMIUM_PATH=/usr/bin/chromium
 COPY src ./src
 USER node
+RUN node --input-type=module -e "await import('./src/runner/container-server.ts')"
 EXPOSE 8080
 CMD ["node", "src/runner/container-server.ts"]

@@ -75,6 +75,19 @@ test("no parent secrets in child env/argv/home, unique proxy per server and clea
   assert.equal(events.at(-1)?.type, "run.completed");
 });
 
+test("BYOK reaches Codex only via its own environment, without a shared login file", async t => {
+  const { config, exe } = await fixture(t, `
+    const key = process.env.CODEX_API_KEY;
+    if (!key || config.includes(key) || args.includes(key) || readdirSync('.').includes('auth.json')) process.exit(1);
+    message("received");
+    ${complete}`);
+  const apiKey = randomUUID();
+  const events: NormalizedRunEvent[] = [];
+  const summary = await Effect.runPromise(new CodexHarnessAdapter(exe).run({ config, apiKey }, e => events.push(e)));
+  assert.equal(summary.outcome, "completed");
+  assert(!JSON.stringify(events).includes(apiKey));
+});
+
 test("redacts secrets, Bearer and base64 in text and errors", async t => {
   const { config, events, run } = await fixture(t, `
     message("private-value header-value Bearer other " + "A".repeat(900));
@@ -177,7 +190,7 @@ test("cancellation still counts a final telemetry flush during TERM", async t =>
 });
 
 test("full masked Codex text survives beyond the preview limit", async t => {
-  const { run, events } = await fixture(t, `message("word ".repeat(1200) + "bengt_run_synthetic end");${complete}`);
+  const { run, events } = await fixture(t, `message("word ".repeat(1200) + "alpha_run_synthetic end");${complete}`);
   assert.equal((await run()).outcome, "completed");
   const event = events.find(e => e.type === "text");
   assert(event?.type === "text" && event.text.length > 6000);

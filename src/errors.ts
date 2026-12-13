@@ -10,7 +10,8 @@ export class ValidationError extends Data.TaggedError("ValidationError")<{
 export class ContentTypeError extends Data.TaggedError("ContentTypeError") {}
 export class PayloadTooLargeError extends Data.TaggedError("PayloadTooLargeError") {}
 export class ConflictError extends Data.TaggedError("ConflictError")<{
-  message: "No resumable session" | "Run is not active";
+  message: "No resumable session" | "Run is not active" | "Project already exists" | "Project changed, retry"
+    | "Managed run is active" | "Managed cleanup pending";
 }> {}
 export class UnavailableError extends Data.TaggedError("UnavailableError")<{
   message: "Harness unavailable" | "Shutting down";
@@ -24,3 +25,6 @@ export class BudgetExceededError extends Data.TaggedError("BudgetExceededError")
 export class RunTimeoutError extends Data.TaggedError("RunTimeoutError") {}
 export class RunCancelledError extends Data.TaggedError("RunCancelledError") {}
 export class ProvisionError extends Data.TaggedError("ProvisionError")<{ message: string }> {}
+export class MonthlyBudgetExceededError extends Data.TaggedError("MonthlyBudgetExceededError") {}
+export class ProviderUnavailableError extends Data.TaggedError("ProviderUnavailableError") {}
+export class CryptoError extends Data.TaggedError("CryptoError") {}

@@ -2,11 +2,12 @@ import { timingSafeEqual } from "node:crypto";
 import { Cause, Effect, Layer, ManagedRuntime, Option, Schema as S } from "effect";
 import { decode, label } from "../contracts/index.ts";
 import { AuthError, ForbiddenError, NotFoundError, ValidationError, StorageError, PayloadTooLargeError,
-  ContentTypeError, type ConflictError, type UnavailableError, type WebhookSsrfError,
+  ContentTypeError, type CryptoError, type MonthlyBudgetExceededError, type ProviderUnavailableError, type ConflictError, type UnavailableError, type WebhookSsrfError,
   type WebhookDeliveryError, type McpProxyError, type HarnessError } from "../errors.ts";
 import { statuses, type Run, ControlPlaneStore, TraceBlobStore } from "../storage/index.ts";
-import { authenticate, hash, message, type Options, type Project } from "./config.ts";
+import { hash, message, type Options } from "./config.ts";
 import { ControlPlane, recover } from "./control-plane.ts";
+import { projectRequest } from "./projects.ts";
 import { WebhookDispatcher } from "./dispatcher.ts";
 
 const filters = S.Struct({
@@ -38,13 +39,15 @@ const body = Effect.fnUntraced(function*(req: Request) {
 });
 
 type HttpError = AuthError | ForbiddenError | NotFoundError | ValidationError | StorageError | PayloadTooLargeError
-  | ContentTypeError | ConflictError | UnavailableError | WebhookSsrfError | WebhookDeliveryError | McpProxyError | HarnessError;
+  | CryptoError | MonthlyBudgetExceededError | ProviderUnavailableError | ContentTypeError | ConflictError | UnavailableError | WebhookSsrfError | WebhookDeliveryError | McpProxyError | HarnessError;
 
 function respondError(cause: Cause.Cause<HttpError>) {
   const fail = (status: number, error: string) => json(status, { error });
   const error = Option.getOrUndefined(Cause.findErrorOption(cause));
   switch (error?._tag) {
     case "AuthError": return fail(401, "Unauthorized");
+    case "MonthlyBudgetExceededError": return fail(402, "Monthly budget exceeded");
+    case "ProviderUnavailableError": return fail(422, "Missing provider credentials for this harness");
     case "ForbiddenError": return fail(403, "Forbidden");
     case "NotFoundError": return fail(404, "Not found");
     case "ValidationError": return fail(400, error.message);
@@ -65,7 +68,7 @@ function json(status: number, data: unknown) {
 }
 
 function view(run: Run) {
-  const { traceBlobKey, ...fields } = run;
+  const { traceBlobKey, monthBaseNanos, ...fields } = run;
   const durationMs = run.durationMs + (run.status === "running" ? Math.max(0, Date.now() - Date.parse(run.startedAt)) : 0);
   const nanos = run.usage.costUsdNanos;
   return { ...fields, durationMs, costUsd: Math.floor(nanos / 1e9) + "." + String(nanos % 1e9).padStart(9, "0") };
@@ -118,27 +121,15 @@ function inspector(req: Request, options: Options, loopback: boolean) {
   return options.localInspector && !auth && loopback;
 }
 
-function validateProjects(projects: Project[], adminToken?: string) {
-  if (new Set(projects.map(p => p.apiKeyHash.toString("hex"))).size !== projects.length ||
-      new Set(projects.map(p => p.slug)).size !== projects.length ||
-      projects.some(p => !S.is(label)(p.slug) || p.apiKeyHash.length !== 32 ||
-        (adminToken && timingSafeEqual(hash(adminToken), p.apiKeyHash)))) {
-    throw new Error("Invalid project configuration");
-  }
-}
-
 export type AssetLoader = (name: "index.html" | "app.js" | "style.css") => Promise<string>;
 
 export async function createFetchHandler(options: Options,
   storage: Layer.Layer<ControlPlaneStore | TraceBlobStore, StorageError>,
-  webhooks: Layer.Layer<WebhookDispatcher>, asset: AssetLoader,
-  refresh?: Effect.Effect<Project[], StorageError>) {
-  const { projects } = options;
-  validateProjects(projects, options.adminToken);
+  webhooks: Layer.Layer<WebhookDispatcher>, asset: AssetLoader) {
   const runtime = ManagedRuntime.make(ControlPlane.layer(options).pipe(
-    Layer.provide(webhooks), Layer.provideMerge(storage)));
+    Layer.provideMerge(webhooks), Layer.provideMerge(storage)));
   try {
-    await runtime.runPromise(recover(projects));
+    await runtime.runPromise(recover(options));
   } catch (error) {
     await runtime.dispose();
     throw error;
@@ -157,29 +148,34 @@ export async function createFetchHandler(options: Options,
     const post = req.method === "POST";
     if (get && pathname === "/healthz") return json(200, { ok: true });
     const ui = pathname === "/ui" || pathname.startsWith("/ui/");
-    const admin = ui || pathname.startsWith("/v1/admin/");
+    const provisioning = pathname === "/v1/projects" || pathname.startsWith("/v1/projects/");
+    const admin = provisioning || ui || pathname.startsWith("/v1/admin/");
     const auth = req.headers.get("authorization") ?? "";
     const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-    const projects = refresh ? yield* refresh : options.projects;
-    validateProjects(projects, options.adminToken);
-    const project = admin ? undefined : authenticate(token, projects);
+    const project = admin || !token || (options.adminToken && timingSafeEqual(hash(token), hash(options.adminToken)))
+      ? undefined : (yield* store.projects({ digest: hash(token) }))[0];
     if (admin) {
-      if (!inspector(req, options, loopback)) {
-        if (ui) headers.set("www-authenticate", 'Basic realm="Inspector"');
+      if ((provisioning && !options.adminToken) || !inspector(req, options, loopback)) {
+        if (ui || req.headers.get("x-inspector") === "1") headers.set("www-authenticate", 'Basic realm="Inspector"');
         return yield* new AuthError();
       }
       const site = req.headers.get("sec-fetch-site");
       const origin = req.headers.get("origin");
       if ((site && !["same-origin", "none"].includes(site)) ||
           (origin && origin !== new URL(req.url).origin) ||
-          (post && req.headers.get("x-inspector") !== "1" && !auth.startsWith("Bearer "))) {
+          (!get && req.headers.get("x-inspector") !== "1" && !auth.startsWith("Bearer "))) {
         return yield* new ForbiddenError();
       }
     } else if (!project) return yield* new AuthError();
 
+    if (provisioning) {
+      const creating = post && pathname === "/v1/projects";
+      const input = creating || req.method === "PATCH" ? yield* body(req) : undefined;
+      return json(creating ? 201 : 200, yield* projectRequest(options.encryptionKey, plane.saveProject, req.method, pathname, input));
+    }
     if (get && ui) {
       const file = pathname === "/ui/app.js" ? "app.js" : pathname === "/ui/style.css" ? "style.css" :
-        /^\/ui\/?$|^\/ui\/(runs|evals)\/[\w-]+$/.test(pathname) ? "index.html" : null;
+        /^\/ui(?:\/projects)?\/?$|^\/ui\/(runs|evals)\/[\w-]+$/.test(pathname) ? "index.html" : null;
       if (!file) return yield* new NotFoundError();
       const content = yield* Effect.tryPromise({
         try: () => asset(file), catch: () => new StorageError(),
@@ -197,7 +193,7 @@ export async function createFetchHandler(options: Options,
       const query = yield* decode(filters, Object.fromEntries(searchParams));
       if (project && query.project) return yield* new ValidationError({ message: "Invalid filter" });
       const runs = yield* store.list({ ...query, project: project?.slug ?? query.project, limit: Number(query.limit ?? 100) });
-      return json(200, { projects: admin ? projects.map(p => p.slug) : undefined, runs: runs.map(view) });
+      return json(200, { projects: admin ? (yield* store.projects()).map(p => p.slug) : undefined, runs: runs.map(view) });
     }
     const group = path.match(/^\/v1\/evals\/([\w-]{1,80})$/)?.[1];
     if (get && group) {
@@ -217,7 +213,7 @@ export async function createFetchHandler(options: Options,
           "content-disposition": 'attachment; filename="raw.ndjson.gz"' } });
       }
       if (post && action === "messages" && project) {
-        yield* plane.message(run.id, (yield* decode(message, yield* body(req))).text);
+        yield* plane.message(project, token, run.id, (yield* decode(message, yield* body(req))).text);
         return json(202, { runId: run.id, status: "running" });
       }
       if (post && action === "cancel") {

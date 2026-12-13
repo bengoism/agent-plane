@@ -1,21 +1,26 @@
 import { randomUUID } from "node:crypto";
 import { gzipSync } from "node:zlib";
-import { Cause, Context, Deferred, Effect, Exit, Fiber, FiberSet, Layer, Option, Queue } from "effect";
+import { Cause, Context, Deferred, Effect, Exit, Fiber, FiberSet, Layer, Option, Queue, Semaphore } from "effect";
 import { decode, type EventBody, type NormalizedRunEvent, type Outcome, type RunConfig,
   type RunSummary, type Usage } from "../contracts/index.ts";
-import { BudgetExceededError, ConflictError, HarnessError, RunTimeoutError, StorageError,
-  UnavailableError, ValidationError } from "../errors.ts";
+import { AuthError, BudgetExceededError, ConflictError, HarnessError, RunTimeoutError, StorageError,
+  ForbiddenError, MonthlyBudgetExceededError, ProviderUnavailableError, UnavailableError, ValidationError } from "../errors.ts";
 import { emptyUsage } from "../contracts/usage.ts";
 import { mask, redact } from "../runner/redact.ts";
 import { Harness, runHarness, type HarnessLayer, type RunError } from "../runner/harness.ts";
-import { ControlPlaneStore, TraceBlobStore, type CleanupHandle, type Run } from "../storage/index.ts";
-import { create, validateInput, type Options, type Project } from "./config.ts";
+import { ControlPlaneStore, TraceBlobStore, type CleanupHandle, type ProjectRecord, type Run } from "../storage/index.ts";
+import { create, hash, validateInput, type Options } from "./config.ts";
+import { AnthropicManagedHarnessAdapter } from "../runner/anthropic-managed-adapter.ts";
+import { open } from "../storage/crypto.ts";
+import { providerKeys } from "./projects.ts";
 import { WebhookDispatcher, type Notification } from "./dispatcher.ts";
 
 interface Job {
   run: Run;
+  projectId: string;
   config: RunConfig;
   adapter: HarnessLayer;
+  apiKey: string;
   secrets: string[];
   vault?: string;
   hook?: (event: Notification) => void;
@@ -37,7 +42,7 @@ function cumulative(base: Usage, turn: Usage): Usage {
 }
 
 function sanitize(event: EventBody, secrets: string[]) {
-  const fields = ["tool", "server", "callId", "path", "message", "text", "payload"];
+  const fields = ["tool", "server", "callId", "path", "message", "text", "payload", "method"];
   return Object.fromEntries(Object.entries(event).map(([k, v]) =>
     [k, fields.includes(k) && typeof v === "string" ? mask(v, secrets) : v])) as EventBody;
 }
@@ -61,16 +66,41 @@ function cleanup(store: ControlPlaneStore, adapter: HarnessLayer | undefined, ha
     yield* store.removeHandle(runId, project);
   });
   return (adapter ? Effect.provide(close, adapter) : Effect.fail(new HarnessError())).pipe(
-    Effect.catchCause(() => Effect.logWarning("Managed cleanup pending for run", runId)));
+    Effect.as(true),
+    Effect.catchCause(() => Effect.logWarning("Managed cleanup pending for run", runId).pipe(Effect.as(false))));
 }
 
+const resolveHarness = Effect.fnUntraced(function*(options: Options, project: ProjectRecord, kind: Run["harness"]) {
+  const keys = yield* providerKeys(options.encryptionKey, project);
+  const apiKey = kind === "codex" ? keys.codexApiKey ?? options.platform?.codexApiKey
+    : keys.anthropicApiKey ?? options.platform?.anthropicApiKey;
+  if (!apiKey) return yield* new ProviderUnavailableError();
+  const { managedAgentId: agentId, managedEnvironmentId: environmentId } = keys;
+  const adapter = kind === "anthropic-managed"
+    ? options.managed ?? (agentId && environmentId ? AnthropicManagedHarnessAdapter.layer({ apiKey, agentId, environmentId }) : undefined)
+    : options.adapters[kind];
+  if (!adapter) return yield* new ProviderUnavailableError();
+  return { apiKey, adapter, secrets: [apiKey, ...Object.values(keys)] };
+});
+
+const limit = Effect.fnUntraced(function*(project: ProjectRecord, harness: Run["harness"], max: number, prior = 0) {
+  if (project.monthlyBudgetNanos === null) return max;
+  const remaining = project.monthlyBudgetNanos - project.monthSpendNanos;
+  const cap = Math.min(max, prior + remaining);
+  const effective = harness === "anthropic-managed" ? Math.floor(cap / 1e7) * 1e7 : cap;
+  if (effective <= prior) return yield* new MonthlyBudgetExceededError();
+  return effective;
+});
+
 // Restore cleanup work, never replay prompts or resume with missing secrets.
-export const recover = Effect.fnUntraced(function*(projects: Project[]) {
+export const recover = Effect.fnUntraced(function*(options: Options) {
   const store = yield* ControlPlaneStore;
   for (const handle of yield* store.handles()) {
     const run = yield* store.get(handle.runId);
     if (!run) continue;
-    const adapter = projects.find(p => p.slug === run.project)?.adapters[run.harness];
+    const [project] = yield* store.projects({ slug: run.project });
+    const adapter = project && (yield* resolveHarness(options, project, run.harness).pipe(
+      Effect.catchTag("ProviderUnavailableError", () => Effect.succeed(undefined))))?.adapter;
     yield* cleanup(store, adapter, handle, true, run.project);
   }
   for (const run of yield* store.list({ status: "running" })) yield* interrupted(store, run.id, run.project);
@@ -81,6 +111,23 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
   const blobs = yield* TraceBlobStore;
   const webhooks = yield* WebhookDispatcher;
   const jobs = new Map<string, Job>();
+  // One coordinator owns this database. Serialize only admission, never execution.
+  const admissions = new Map<string, Semaphore.Semaphore>();
+  function admission(id: string) {
+    let gate = admissions.get(id);
+    if (!gate) {
+      gate = Semaphore.makeUnsafe(1);
+      admissions.set(id, gate);
+    }
+    return gate.withPermits(1);
+  }
+  const recheck = Effect.fnUntraced(function*(project: ProjectRecord, token: string) {
+    const [current] = yield* store.projects({ digest: hash(token), includeReservations: true });
+    if (!current || current.id !== project.id) return yield* new AuthError();
+    if (current.status === "suspended") return yield* new ForbiddenError();
+    if (current.revision !== project.revision) return yield* new ConflictError({ message: "Project changed, retry" });
+    return current;
+  });
   const pending = yield* FiberSet.make<void, never>();
   const spawn = yield* FiberSet.runtime(pending)();
   const timers = yield* FiberSet.make<void, never>();
@@ -89,8 +136,37 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
   function release(job: Job, interrupt: boolean) {
     const { run, adapter, vault } = job;
     if (!run.externalSessionId && !vault) return Effect.void;
-    return cleanup(store, adapter, { runId: run.id, session: run.externalSessionId ?? "", vault }, interrupt, run.project);
+    return cleanup(store, adapter, { runId: run.id, session: run.externalSessionId ?? "", vault }, interrupt, run.project).pipe(Effect.asVoid);
   }
+
+  // Serialize project writes with admission. Never combine an old hosted
+  // session or vault with a new account, agent or environment.
+  const saveProject = (project: ProjectRecord, managedChanged: boolean) =>
+    admission(project.id)(Effect.gen(function*() {
+      if (managedChanged) {
+        const [current] = yield* store.projects({ slug: project.slug });
+        if (!current || current.revision !== project.revision) return false;
+        const hosted = [...jobs.values()].filter(job =>
+          job.projectId === project.id && job.run.harness === "anthropic-managed");
+        if (hosted.some(job => job.busy)) return yield* new ConflictError({ message: "Managed run is active" });
+        for (const job of hosted) {
+          jobs.delete(job.run.id);
+          if (job.expiry) yield* Fiber.interrupt(job.expiry);
+        }
+        // Retry durable cleanup under the original identity even when a
+        // previous PATCH or restart already removed the in-memory job.
+        for (const handle of yield* store.handles(project.slug)) {
+          const run = yield* store.get(handle.runId, project.slug);
+          if (!run) continue;
+          const adapter = hosted.find(job => job.run.id === run.id)?.adapter ??
+            Option.getOrUndefined(yield* resolveHarness(options, current, run.harness).pipe(Effect.option))?.adapter;
+          if (!(yield* cleanup(store, adapter, handle, run.status !== "completed", run.project))) {
+            return yield* new ConflictError({ message: "Managed cleanup pending" });
+          }
+        }
+      }
+      return yield* store.saveProject(project);
+    }).pipe(Effect.uninterruptible));
 
   const execute = Effect.fnUntraced(function*(job: Job) {
     const { run, config, secrets, adapter, hook } = job;
@@ -151,14 +227,14 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
       append(sanitize(event, secrets));
     }
 
-    yield* store.append(run, { type: "run.started", harness, model, runId, seq: ++run.lastSeq, ts: run.startedAt });
+    if (first) yield* store.append(run, { type: "run.started", harness, model, runId, seq: ++run.lastSeq, ts: run.startedAt });
     const prior = harness !== "anthropic-managed" ? base.costUsdNanos : 0;
     const turn = runHarness({
       config: { ...config, budget: {
         ...config.budget, maxUsd: (maxUsdNanos - prior) / 1e9,
         softWarnUsd: Math.max(1, Math.round(softWarnUsd * 1e9) - prior) / 1e9,
       } },
-      secrets,
+      secrets, apiKey: job.apiKey,
       session: run.externalSessionId ? { id: run.externalSessionId, vault: job.vault, usage: base } : undefined,
       onVault: vault => store.saveHandle({ runId, session: "", vault }, run.project).pipe(
         Effect.tap(() => Effect.sync(() => { job.vault = vault; }))),
@@ -221,10 +297,10 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     notify(run.status === "failed" ? "run.failed" : "run.completed");
     if (run.status === "completed" && !closed) {
       job.expiry = yield* FiberSet.run(timers, Effect.sleep("14 days").pipe(
-        Effect.andThen(() => {
+        Effect.andThen(admission(job.projectId)(Effect.suspend(() => {
           jobs.delete(runId);
           return Effect.uninterruptible(release(job, false));
-        })));
+        })))));
     } else {
       jobs.delete(runId);
       if (!managedClosed) yield* release(job, false);
@@ -243,57 +319,99 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     }))));
   }
 
-  const start = Effect.fnUntraced(function*(project: Project, token: string, body: unknown) {
-    const input = yield* decode(create, body);
-    const { harness, model, mcpServers, budget, prompt, evalGroupId } = input;
-    const adapter = project.adapters[harness];
-    if (!adapter) return yield* new UnavailableError({ message: "Harness unavailable" });
-    const secrets = [token, options.adminToken, project.webhookSecret,
-      ...mcpServers.flatMap(s => [s.bearerToken, ...Object.values(s.headers ?? {})])].filter((s): s is string => !!s);
-    yield* validateInput(input, project, secrets);
+  const prepare = Effect.fnUntraced(function*(project: ProjectRecord, token: string,
+    input: Pick<RunConfig, "harness" | "mcpServers"> & { webhookUrl?: string }) {
+    const { apiKey, adapter, secrets } = yield* resolveHarness(options, project, input.harness);
+    const secret = project.webhookSecretEnc
+      ? yield* open(options.encryptionKey, project.id, "webhook_secret", project.webhookSecretEnc) : undefined;
+    secrets.push(token, options.adminToken ?? "", secret ?? "",
+      ...input.mcpServers.flatMap(s => [s.bearerToken, ...Object.values(s.headers ?? {})]));
     const url = input.webhookUrl ?? project.webhookUrl;
     let hook: Job["hook"];
     if (url) {
-      const secret = project.webhookSecret;
       if (!secret) return yield* new ValidationError({ message: "Webhook signing unavailable" });
       const target = yield* webhooks.destination(url, options.allowLocalWebhooks);
-      hook = event => spawn(webhooks.deliver(target, secret, event).pipe(
-        Effect.catch(() => Effect.logWarning("Webhook delivery exhausted"))));
+      hook = event => spawn(Effect.gen(function*() {
+        // Recheck revocation and signing-key rotation even for in-flight turns.
+        const [current] = yield* store.projects({ slug: project.slug });
+        if (!current?.webhookSecretEnc || current.webhookUrl !== project.webhookUrl) return;
+        const signingKey = yield* open(options.encryptionKey, current.id, "webhook_secret", current.webhookSecretEnc);
+        yield* webhooks.deliver(target, signingKey, event);
+      }).pipe(Effect.catch(() => Effect.logWarning("Webhook delivery exhausted"))));
     }
-    const now = new Date().toISOString();
-    const id = randomUUID();
-    const profile = input.profile ?? project.defaultProfile;
-    const run: Run = {
-      id, project: project.slug, status: "running", model, harness, profile, evalGroupId,
-      metadata: redact(input.metadata, secrets) as Run["metadata"], usage: emptyUsage(),
-      maxUsdNanos: Math.round(budget.maxUsd * 1e9), traceBlobKey: project.slug + "/" + id + "/raw.ndjson.gz",
-      startedAt: now, createdAt: now, durationMs: 0, lastSeq: 0, toolCalls: 0,
-    };
-    const config = { runId: id, harness, model, containerProfile: profile, budget, prompt, mcpServers };
-    const job: Job = { run, config, adapter, secrets, hook, trace: [], busy: true };
-    if (closed) return yield* new UnavailableError({ message: "Shutting down" });
-    yield* Effect.uninterruptible(store.create(run).pipe(Effect.tap(() => Effect.sync(() => {
-      jobs.set(id, job);
-      launch(job);
-    }))));
-    return id;
+    return { apiKey, adapter, secrets, hook };
   });
 
-  const message = Effect.fnUntraced(function*(id: string, text: string) {
+  const start = Effect.fnUntraced(function*(project: ProjectRecord, token: string, body: unknown) {
+    const input = yield* decode(create, body);
+    const { harness, model, mcpServers, prompt, evalGroupId } = input;
+    if (project.status === "suspended") return yield* new ForbiddenError();
+    if (project.monthlyBudgetNanos !== null && project.monthSpendNanos >= project.monthlyBudgetNanos) {
+      return yield* new MonthlyBudgetExceededError();
+    }
+    yield* validateInput(input, project, options.allowLocalWebhooks);
+    const ready = yield* prepare(project, token, input);
+    const { secrets } = ready;
+    if (evalGroupId && mask(evalGroupId, secrets) !== evalGroupId) {
+      return yield* new ValidationError({ message: "Invalid eval group" });
+    }
+    return yield* admission(project.id)(Effect.gen(function*() {
+      const current = yield* recheck(project, token);
+      const maxUsdNanos = yield* limit(current, harness, Math.round(input.budget.maxUsd * 1e9));
+      const maxUsd = maxUsdNanos / 1e9;
+      const budget = { ...input.budget, maxUsd, softWarnUsd: Math.min(input.budget.softWarnUsd, maxUsd) };
+      const now = new Date().toISOString();
+      const id = randomUUID();
+      const profile = input.profile ?? project.defaultProfile;
+      const run: Run = {
+        id, project: project.slug, status: "running", model, harness, profile, evalGroupId,
+        metadata: redact(input.metadata, secrets) as Run["metadata"], usage: emptyUsage(),
+        maxUsdNanos, traceBlobKey: project.slug + "/" + id + "/raw.ndjson.gz",
+        startedAt: now, createdAt: now, durationMs: 0, lastSeq: 0, toolCalls: 0,
+      };
+      const config = { runId: id, harness, model, containerProfile: profile, budget, prompt, mcpServers };
+      const job: Job = { run, projectId: project.id, config, ...ready, trace: [], busy: true };
+      if (closed) return yield* new UnavailableError({ message: "Shutting down" });
+      yield* Effect.uninterruptible(store.create(run).pipe(Effect.tap(() => Effect.sync(() => {
+        jobs.set(id, job);
+        launch(job);
+      }))));
+      return id;
+    }));
+  });
+
+  const message = Effect.fnUntraced(function*(project: ProjectRecord, token: string, id: string, text: string) {
+    if (project.status === "suspended") return yield* new ForbiddenError();
     const job = jobs.get(id);
     if (!job || job.busy || job.run.status !== "completed" || closed) {
       return yield* new ConflictError({ message: "No resumable session" });
     }
-    job.busy = true;
-    if (job.expiry) yield* Fiber.interrupt(job.expiry);
-    const { run, config } = job;
-    job.config = { ...config, prompt: run.harness !== "anthropic-managed"
-      ? config.prompt + "\n\nAssistant:\n" + (run.finalText ?? "") + "\n\nUser:\n" + text : text };
-    run.status = "running";
-    run.startedAt = new Date().toISOString();
-    delete run.completedAt;
-    delete run.finalText;
-    launch(job);
+    if (job.config.containerProfile !== project.defaultProfile ||
+        job.config.mcpServers.some(server => !project.mcpUrls.includes(server.url))) {
+      return yield* new ValidationError({ message: "Invalid request" });
+    }
+    const ready = yield* prepare(project, token, job.config);
+    yield* admission(project.id)(Effect.gen(function*() {
+      const current = yield* recheck(project, token);
+      const max = yield* limit(current, job.run.harness, job.run.maxUsdNanos, job.run.usage.costUsdNanos);
+      if (job.busy || jobs.get(id) !== job || closed) return yield* new ConflictError({ message: "No resumable session" });
+      const { run, config } = job;
+      const next: Run = { ...run, maxUsdNanos: max, lastSeq: run.lastSeq + 1,
+        status: "running", startedAt: new Date().toISOString() };
+      if (next.startedAt.slice(0, 7) !== run.startedAt.slice(0, 7)) next.monthBaseNanos = run.usage.costUsdNanos;
+      delete next.completedAt;
+      delete next.finalText;
+      // Publish the reservation before admitting another turn for this project.
+      yield* store.append(next, { type: "run.started", harness: run.harness, model: run.model,
+        runId: id, seq: next.lastSeq, ts: next.startedAt });
+      if (job.expiry) yield* Fiber.interrupt(job.expiry);
+      Object.assign(job, ready, { run: next, secrets: [...new Set([...job.secrets, ...ready.secrets])] });
+      job.config = { ...config, budget: { ...config.budget, maxUsd: max / 1e9,
+        softWarnUsd: Math.min(config.budget.softWarnUsd, max / 1e9) },
+        prompt: run.harness !== "anthropic-managed"
+          ? config.prompt + "\n\nAssistant:\n" + (run.finalText ?? "") + "\n\nUser:\n" + text : text };
+      launch(job);
+    }));
   }, Effect.uninterruptible);
 
   function stop(job: Job) {
@@ -325,7 +443,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     jobs.clear();
   }));
 
-  return { start, cancel, message, trace, idle: FiberSet.awaitEmpty(pending), active: (id: string) => !!jobs.get(id)?.busy };
+  return { start, cancel, message, trace, saveProject, idle: FiberSet.awaitEmpty(pending), active: (id: string) => !!jobs.get(id)?.busy };
 });
 
 export class ControlPlane extends Context.Service<ControlPlane, Effect.Success<ReturnType<typeof makeControlPlane>>>()(

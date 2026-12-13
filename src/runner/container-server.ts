@@ -1,16 +1,34 @@
 import { timingSafeEqual, createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
-import { Effect, Fiber, Layer, ManagedRuntime } from "effect";
+import { Effect, Fiber, Layer, ManagedRuntime, Schema as S } from "effect";
 import { decode, RunContract } from "../contracts/index.ts";
 import { PayloadTooLargeError, ValidationError } from "../errors.ts";
+import { publicAddress, sendPinned } from "../server/webhooks.ts";
 import { runHarness } from "./harness.ts";
 import { registry, type HarnessRegistry } from "./registry.ts";
 import { redact } from "./redact.ts";
 
 const digest = (s: string) => createHash("sha256").update(s).digest();
 
-export function createContainerServer(secret: string, adapters: HarnessRegistry = registry) {
+const notification = S.Struct({
+  url: S.String, address: S.String.check(S.makeFilter(publicAddress)), body: S.String,
+  headers: S.Struct({
+    "webhook-id": S.String, "webhook-timestamp": S.String, "webhook-signature": S.String,
+    "content-type": S.Literal("application/json"),
+  }),
+});
+
+export const relay = Effect.fnUntraced(function*(input: unknown, send: typeof sendPinned = sendPinned) {
+  const { url: raw, address, headers, body } = yield* decode(notification, input);
+  const url = URL.parse(raw);
+  if (!url || url.protocol !== "https:" || url.username || url.password || url.hash) {
+    return yield* new ValidationError({ message: "Invalid request" });
+  }
+  yield* send({ url, address, host: url.hostname }, headers, body).pipe(Effect.timeout(3000));
+});
+
+export function createContainerServer(secret: string, adapters: HarnessRegistry = registry, webhookOnly = false) {
   if (!secret) throw new Error("Missing runner credential");
   const expected = digest("Bearer " + secret);
   const runtime = ManagedRuntime.make(Layer.empty);
@@ -23,6 +41,22 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
     if (req.method === "GET" && req.url === "/healthz") return res.writeHead(200).end("ok");
     if (!timingSafeEqual(expected, digest(req.headers.authorization ?? ""))) return res.writeHead(401).end();
     if (req.method !== "POST" || closing) return res.writeHead(404).end();
+    const read = Effect.tryPromise({
+      try: async () => {
+        let data = "";
+        for await (const chunk of req.setEncoding("utf8")) {
+          data += chunk;
+          if (data.length > (webhookOnly ? 16_384 : 8_000_000)) throw new PayloadTooLargeError();
+        }
+        return JSON.parse(data) as unknown;
+      },
+      catch: () => new ValidationError({ message: "Invalid JSON" }),
+    });
+    if (webhookOnly) {
+      if (req.url !== "/internal/webhook") return res.writeHead(404).end();
+      const ok = await runtime.runPromise(Effect.isSuccess(read.pipe(Effect.flatMap(value => relay(value)))));
+      return res.writeHead(ok ? 204 : 502).end();
+    }
     const id = req.url?.match(/^\/internal\/runs\/([\w-]+)\/cancel$/)?.[1];
     if (id) {
       for (const cancelled of receiving) cancelled.add(id);
@@ -33,24 +67,16 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
     if (req.url !== "/internal/runs") return res.writeHead(404).end();
     const cancelled = new Set<string>();
     receiving.add(cancelled);
-    const input = await runtime.runPromiseExit(Effect.tryPromise({
-      try: async () => {
-        let data = "";
-        for await (const chunk of req.setEncoding("utf8")) {
-          data += chunk;
-          if (data.length > 8_000_000) throw new PayloadTooLargeError();
-        }
-        return JSON.parse(data) as unknown;
-      },
-      catch: () => new ValidationError({ message: "Invalid JSON" }),
-    }).pipe(Effect.flatMap(value => decode(RunContract, value))));
+    const input = await runtime.runPromiseExit(read.pipe(Effect.flatMap(value => decode(RunContract, value))));
     receiving.delete(cancelled);
     if (input._tag === "Failure" || input.value.harness === "anthropic-managed") return res.writeHead(400).end();
     const config = input.value;
     const { runId } = config;
     if (cancelled.has(runId) || active.has(runId) || closing || res.destroyed) return res.writeHead(409).end();
     const layer = adapters[input.value.harness];
-    const secrets = [secret, process.env.CODEX_API_KEY ?? "", process.env.ANTHROPIC_API_KEY ?? "",
+    const apiKey = req.headers["x-provider-api-key"];
+    if (Array.isArray(apiKey)) return res.writeHead(400).end();
+    const secrets = [secret, apiKey ?? "", process.env.CODEX_API_KEY ?? "", process.env.ANTHROPIC_API_KEY ?? "",
       ...config.mcpServers.flatMap(s => [s.bearerToken, ...Object.values(s.headers ?? {})])];
     res.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-store" });
     res.flushHeaders();
@@ -59,7 +85,7 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
       if (res.writableLength > 8_000_000) { res.destroy(); return; }
       res.write(JSON.stringify(value) + "\n");
     };
-    const fiber = runtime.runFork(runHarness({ config, secrets,
+    const fiber = runtime.runFork(runHarness({ config, secrets, apiKey,
       trace: raw => write({ trace: redact(raw, secrets) }),
     }, write).pipe(Effect.provide(layer), Effect.asVoid, Effect.catchCause(() => Effect.void)));
     active.set(runId, fiber);
@@ -80,7 +106,7 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const app = createContainerServer(process.env.RUNNER_SECRET ?? "");
+  const app = createContainerServer(process.env.RUNNER_SECRET ?? "", registry, process.env.WEBHOOK_ONLY === "1");
   app.server.listen(8080, "0.0.0.0");
   process.once("SIGTERM", app.close);
   process.once("SIGINT", app.close);

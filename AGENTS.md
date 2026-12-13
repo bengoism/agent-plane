@@ -3,6 +3,7 @@
 TypeScript monorepo/service for harness-agnostic managed agent runs.
 - Keep dependencies minimal and types strict (`tsc --noEmit`).
 - Never commit secrets, API keys, `.env*`, or customer payloads/images.
+- Keep the repository ready for open source. Use generic examples and exclude private app and customer names from code, tests, docs, commits and PR descriptions.
 - Run typecheck + tests before opening a PR; include a concise `show-me`-style PR description.
 
 ## Effect v4 conventions
