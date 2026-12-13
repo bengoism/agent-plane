@@ -185,11 +185,12 @@ async function compare() {
 }
 
 const projectsPath = "/v1/projects";
-async function projectApi(path = "", method = "GET", data) {
-  const result = await fetch(projectsPath + path, { method, body: JSON.stringify(data),
+const projectApi = (path = "", method, data) => adminApi(projectsPath + path, method, data);
+async function adminApi(path, method = "GET", data) {
+  const result = await fetch(path, { method, body: JSON.stringify(data),
     headers: { "content-type": "application/json", "x-inspector": "1" } });
   const reply = await result.json();
-  if (!result.ok) throw new Error(reply.error ?? "Could not save project");
+  if (!result.ok) throw new Error(reply.error ?? "Request failed");
   return reply;
 }
 
@@ -258,11 +259,8 @@ function rotate(p, webhook) {
   dialog.showModal();
 }
 
-function editProject(p) {
-  const dialog = modal(p ? "Edit " + p.slug : "New project");
-  const form = el("form");
-  form.autocomplete = "off";
-  function field(key, label, value, type = "text", values) {
+function fields(form) {
+  return function field(key, label, value, type = "text", values) {
     const wrap = el("label", label);
     const input = el(values ? "select" : type === "textarea" ? "textarea" : "input");
     if (values) input.append(...values.map(v => new Option(v, v)));
@@ -272,7 +270,14 @@ function editProject(p) {
     wrap.append(input);
     form.append(wrap);
     return input;
-  }
+  };
+}
+
+function editProject(environments, p) {
+  const dialog = modal(p ? "Edit " + p.slug : "New project");
+  const form = el("form");
+  form.autocomplete = "off";
+  const field = fields(form);
   if (!p) {
     const slug = field("slug", "Slug", "");
     slug.pattern = "[a-z0-9][a-z0-9\\-]{1,48}";
@@ -282,7 +287,20 @@ function editProject(p) {
   const name = field("name", "Project name", p?.name);
   name.required = true;
   name.maxLength = 120;
-  field("defaultProfile", "Default profile", p?.defaultProfile ?? "light-mcp", "", ["light-mcp", "studio-heavy"]);
+  const profile = field("defaultProfile", "Environment", "", "", []);
+  profile.parentElement.className = "wide";
+  for (const e of environments) {
+    if (e.enabled && e.runnerAvailable) {
+      profile.append(new Option(e.slug + " · " + e.egressMode + " · " + e.resourceTier, e.slug));
+    }
+  }
+  if (p && !Array.from(profile.options).some(o => o.value === p.defaultProfile)) {
+    profile.append(new Option(p.defaultProfile + " · unavailable", p.defaultProfile));
+  }
+  if (p) profile.value = p.defaultProfile;
+  else if (!profile.options.length) profile.append(new Option("No available runner", ""));
+  else if (profile.querySelector('option[value="minimal"]')) profile.value = "minimal";
+  profile.required = true;
   if (p) field("status", "Status", p.status, "", ["active", "suspended"]);
   const budget = field("monthlyBudgetUsd", "Monthly limit · USD", p?.monthlyBudgetUsd, "number");
   budget.min = "0.000000001";
@@ -358,15 +376,15 @@ function editProject(p) {
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 9 });
 async function projects() {
-  const { projects: items } = await projectApi();
+  const [{ projects: items }, { environments }] = await Promise.all([projectApi(), adminApi("/v1/environments")]);
   const grid = group("compare");
-  main.replaceChildren(heading("Projects", button("New project", () => editProject(), "primary")), grid);
+  main.replaceChildren(heading("Projects", button("New project", () => editProject(environments), "primary")), grid);
   if (!items.length) grid.append(el("p", "Create a project to issue your first API key.", "empty panel"));
   for (const p of items) {
     const { codexByok, anthropicByok, anthropicManaged } = p.providers;
     const spend = usd.format(p.monthSpendUsd);
     const card = group("panel project",
-      group("heading", el("h2", p.name), status(p.status), button("Edit", () => editProject(p))),
+      group("heading", el("h2", p.name), status(p.status), button("Edit", () => editProject(environments, p))),
       group("context", link(p.slug, "/ui?project=" + encodeURIComponent(p.slug)), p.defaultProfile,
         el("code", p.apiKeyPrefix ? p.apiKeyPrefix + "…" : "No prefix")),
       group("providers", metric("Codex", codexByok ? "BYOK" : "Platform"),
@@ -384,6 +402,63 @@ async function projects() {
         button("Rotate webhook secret", () => rotate(p, true))));
     grid.append(card);
   }
+  const catalog = group("compare");
+  main.append(group("heading", el("h2", "Environments"), button("New environment", () => editEnvironment())),
+    el("p", "Cloudflare enforces HTTPS policy and resource tiers. On Docker and local hosts, configure network and resource limits separately.", "muted"),
+    catalog);
+  for (const e of environments) {
+    const state = !e.enabled ? "disabled" : e.runnerAvailable ? "configured" : "no runner";
+    catalog.append(group("panel project",
+      group("heading", el("h2", e.name), status(state), button("Edit", () => editEnvironment(e))),
+      group("context", e.slug, "Image " + e.imageRef, e.resourceTier),
+      metric("HTTPS access", e.egressMode === "restricted"
+        ? ["Provider and turn MCP origins", ...e.allowedHosts].join("\n") : "Unrestricted")));
+  }
+}
+
+function editEnvironment(e) {
+  const dialog = modal(e ? "Edit " + e.slug : "New environment");
+  const form = el("form");
+  const field = fields(form);
+  if (!e) field("slug", "Slug", "").required = true;
+  field("name", "Name", e?.name).required = true;
+  field("imageRef", "Image reference", e?.imageRef).required = true;
+  field("resourceTier", "Resource tier", e?.resourceTier ?? "standard-1", "", ["standard-1", "standard-2", "standard-3"]);
+  field("enabled", "Status", e?.enabled === false ? "Disabled" : "Enabled", "", ["Enabled", "Disabled"]);
+  const mode = field("egressMode", "HTTPS access", e?.egressMode ?? "restricted", "", ["restricted", "unrestricted"]);
+  const hosts = field("allowedHosts", "Additional HTTPS hosts · one per line", e?.allowedHosts.join("\n"), "textarea");
+  hosts.placeholder = "docs.example.org";
+  hosts.parentElement.className = "wide";
+  mode.onchange = () => { hosts.disabled = mode.value === "unrestricted"; };
+  mode.onchange();
+  const error = el("div", "", "wide error");
+  error.setAttribute("role", "alert");
+  const submit = el("button", e ? "Save changes" : "Create environment", "primary");
+  form.append(el("small", "Changes apply to all projects using this environment on their next turn.", "wide"),
+    error, group("actions wide", button("Cancel", () => dialog.close()), submit));
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(form));
+    data.enabled = data.enabled === "Enabled";
+    if (!hosts.disabled) data.allowedHosts = hosts.value.split("\n").map(v => v.trim()).filter(Boolean);
+    if (e) {
+      for (const key of Object.keys(data)) {
+        if (JSON.stringify(data[key]) === JSON.stringify(e[key])) delete data[key];
+      }
+      if (!Object.keys(data).length) return dialog.close();
+    }
+    submit.disabled = true;
+    try {
+      await adminApi("/v1/environments" + (e ? "/" + e.slug : ""), e ? "PATCH" : "POST", data);
+      dialog.close();
+      projects().catch(problem);
+    } catch (failure) {
+      error.textContent = failure.message;
+      submit.disabled = false;
+    }
+  };
+  dialog.append(form);
+  dialog.showModal();
 }
 
 document.querySelector(route === "projects" ? 'nav a[href="/ui/projects"]' : "nav a:not(.brand)").setAttribute("aria-current", "page");

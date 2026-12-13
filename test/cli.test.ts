@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { decode, RunContract } from "../src/contracts/index.ts";
 
 const spec = {
-  runId: "cli", harness: "codex", model: "gpt-6.3-astra", prompt: "ping", containerProfile: "light-mcp",
+  runId: "cli", harness: "codex", model: "gpt-6.3-astra", prompt: "ping", containerProfile: "minimal",
   budget: { maxUsd: 1, softWarnUsd: 0.8, timeoutMs: 5000 }, mcpServers: [],
 };
 

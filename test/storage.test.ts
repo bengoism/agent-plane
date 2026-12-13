@@ -26,6 +26,12 @@ export async function database() {
     await db.query("INSERT INTO projects(id,slug,name,api_key_hash,default_profile) VALUES ($1,$2,$2,$3,'light-mcp')",
       ["id-" + slug, slug, hash(slug)]);
   }
+  await db.exec(`INSERT INTO agent_runs(id, project_id, harness, model, profile, status, max_usd_nanodollars, trace_blob_key, started_at)
+    VALUES (gen_random_uuid(),'id-a','codex','model','studio-heavy','completed',1,'legacy',now())`);
+  await db.exec(await readFile("migrations/0004_environments.sql", "utf8"));
+  assert.deepEqual((await db.query(`SELECT profile, enabled FROM agent_runs JOIN environments ON profile=slug`)).rows,
+    [{ profile: "studio-heavy", enabled: false }]);
+  await db.exec("DELETE FROM agent_runs WHERE trace_blob_key='legacy'");
   await db.exec("SET SESSION AUTHORIZATION backend");
   const transact: Transaction = work => Effect.tryPromise({
     try: () => db.transaction(tx => work(async (sql, params) => (await tx.query<Record<string, unknown>>(sql, params)).rows)),
@@ -39,12 +45,13 @@ test("Postgres directory, atomic cursor, usage, eval, cleanup and RLS under a no
   t.after(() => db.close());
   const ts = new Date().toISOString();
   const id = crypto.randomUUID();
-  const run: Run = { id, project: "a", harness: "claude-sdk", model: "claude-sonnet-5-5", profile: "light-mcp",
+  const run: Run = { id, project: "a", harness: "claude-sdk", model: "claude-sonnet-5-5", profile: "minimal",
     usage: emptyUsage(), evalGroupId: "ab", status: "running", maxUsdNanos: 9000000000, traceBlobKey: id,
     createdAt: ts, startedAt: ts, metadata: { name: "x' OR true --" }, durationMs: 0, lastSeq: 0, toolCalls: 0 };
   await Effect.runPromise(Effect.gen(function*() {
     const store = yield* ControlPlaneStore;
     const directory = yield* store.projects();
+    assert.equal(directory[0]?.defaultProfile, "minimal");
     assert.deepEqual(directory[0]?.apiKeyHash, hash("a"));
     yield* store.create(run);
     yield* store.create({ ...run, harness: "codex", id: crypto.randomUUID(), traceBlobKey: "other" });
@@ -80,8 +87,13 @@ test("Postgres directory, atomic cursor, usage, eval, cleanup and RLS under a no
     assert.deepEqual(JSON.parse(JSON.stringify(yield* store.get(id, "a"))), run);
   }).pipe(Effect.provide(layer)));
 
+  await db.exec("SET ROLE agent_plane_admin; UPDATE environments SET enabled=false WHERE slug='dev'");
+  await assert.rejects(db.query("DELETE FROM environments"), /permission denied/);
   // Deliberately omit SQL project predicates. RLS must work independently.
   await db.exec("SET ROLE agent_plane_tenant");
+  assert.deepEqual((await db.query("SELECT slug FROM environments")).rows, [{ slug: "minimal" }]);
+  await assert.rejects(db.query("UPDATE environments SET enabled=true"), /permission denied/);
+  await assert.rejects(db.query("INSERT INTO environments DEFAULT VALUES"), /permission denied/);
   assert.equal((await db.query("SELECT * FROM projects")).rows.length, 0);
   await db.exec("SET app.project_id = 'id-b'");
   assert.deepEqual((await db.query("SELECT slug FROM projects")).rows, [{ slug: "b" }]);
@@ -154,7 +166,7 @@ test("Fetch → SDK → PG/R2 handles auth rotation, multi-turn totals, Last-Eve
   assert.equal((await call("/v1/runs", "a")).status, 401);
   const input = { harness: "claude-sdk", model: "claude-sonnet-5-5", prompt: "first", evalGroupId: "pair",
     budget: { maxUsd: 1, softWarnUsd: 0.00006, timeoutMs: 2000 } };
-  for (const patch of [{ profile: "studio-heavy" }, { webhookUrl: "https://untrusted.test" }]) {
+  for (const patch of [{ profile: "dev" }, { webhookUrl: "https://untrusted.test" }]) {
     assert.equal((await call("/v1/runs", "rotated", { ...input, ...patch })).status, 400);
   }
   const created = await call("/v1/runs", "rotated", input);

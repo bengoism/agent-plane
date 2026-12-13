@@ -1,13 +1,13 @@
 # Self-host with Docker Compose
 
-Run one Node control plane, PostgreSQL 17 and a private `light-mcp` runner
+Run one Node control plane, PostgreSQL 17 and a private `minimal` runner
 on a single host. The Inspector, API, project credentials, budgets and webhooks
 use the [shared router](architecture.md#effect-v4-layers). No Cloudflare
 account or provider key is needed to explore the UI.
 
 ## Start in three steps
 
-Use a fresh checkout with Docker Engine, Docker Compose v2 or later and
+Use a fresh checkout with Docker Engine, Docker Compose 2.17+ with BuildKit and
 OpenSSL. Run the commands from the repository root.
 
 1. **Create a private configuration file** for a new installation.
@@ -56,24 +56,24 @@ OpenSSL. Run the commands from the repository root.
    Only the control plane publishes a port, on host loopback. Change `PORT`
    in `.env` to select a different host port.
 
-Choose **Projects → New project** and select `light-mcp`. Save the project
+Choose **Projects → New project** and select `minimal`. Save the project
 key and webhook secret when shown. Add per-project provider keys for billable
 runs or set optional `CODEX_API_KEY` and `ANTHROPIC_API_KEY` defaults in
 `.env` and run `docker compose up -d` again. See the [run API](architecture.md#run-api).
 
-## Optional heavy runner
+## Optional development runner
 
-Uncomment `RUNNER_HEAVY_URL=http://runner-heavy:8080` in `.env`, then run
+Uncomment the `RUNNER_ENVIRONMENTS` line in `.env` and start both services.
 
 ```sh
-docker compose --profile heavy up -d
-docker compose --profile heavy ps
+docker compose --profile dev up -d --build
+docker compose --profile dev ps
 ```
 
-Wait for `runner-heavy` to become healthy before starting a `studio-heavy`
-project. Include the profile on future starts and upgrades. Without that URL,
-Codex and Claude SDK requests for this profile return HTTP 400 before a run
-is created. Managed Agents use the hosted API directly.
+Wait for `runner-dev` to become healthy before choosing `dev`. Include the
+profile on future starts and upgrades. The control plane rejects projects and
+runs with a missing runner mapping. See [runner environments](environments.md)
+for custom Dockerfiles, browser tools, API examples and upgrades.
 
 ## Operations and trust boundaries
 
@@ -85,7 +85,7 @@ is created. Managed Agents use the hosted API directly.
 - **Limit access.** Keep Docker access private. PostgreSQL uses a separate
   internal network. Runner ports stay unpublished, with outbound network
   access for providers and MCP. Compose does not enforce the Cloudflare
-  light runner's outbound allowlist. Restrict egress at the host or network
+  outbound allowlist. Restrict egress at the host or network
   boundary, including access to internal services and metadata endpoints.
   Only configure trusted MCP servers. See the [security model](../SECURITY.md).
 - **Terminate TLS** at a trusted reverse proxy on the same host. Set
@@ -112,9 +112,9 @@ is created. Managed Agents use the hosted API directly.
 
 After [database bootstrap](deploy.md#1-bootstrap-an-empty-dedicated-postgresql-database),
 use Node 22.18+ and `npm ci`. Export `DATABASE_URL` with the `plane_backend`
-login, `ADMIN_TOKEN`, `RUNNER_SECRET`, `ENCRYPTION_KEY` and `RUNNER_LIGHT_URL`.
+login, `ADMIN_TOKEN`, `RUNNER_SECRET`, `ENCRYPTION_KEY` and `RUNNER_ENVIRONMENTS`.
 Use private HTTP(S) origins without paths or credentials for the runners.
-Set `RUNNER_HEAVY_URL` only when available. Start with `npm start`.
+For example, set `RUNNER_ENVIRONMENTS=minimal=http://runner-minimal:8080`. Start with `npm start`.
 The defaults are `HOST=0.0.0.0`, `PORT=8787` and `TRACES_DIR=/data/traces`.
 Outside Compose, set `HOST=127.0.0.1` for local access and choose an absolute,
 private, writable trace directory. Send SIGTERM or SIGINT to the Node process

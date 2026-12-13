@@ -54,7 +54,7 @@ services:
         condition: service_healthy
       bootstrap:
         condition: service_completed_successfully
-      runner-light:
+      runner-minimal:
         condition: service_healthy
     ports:
       - "127.0.0.1:${PORT:-8787}:8787"
@@ -65,27 +65,27 @@ services:
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set in .env}
       RUNNER_SECRET: ${RUNNER_SECRET:?set in .env}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set in .env}
-      RUNNER_LIGHT_URL: http://runner-light:8080
-      RUNNER_HEAVY_URL: ${RUNNER_HEAVY_URL:-}
+      RUNNER_ENVIRONMENTS: ${RUNNER_ENVIRONMENTS:-minimal=http://runner-minimal:8080}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
       CODEX_API_KEY: ${CODEX_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
 
-  runner-light:
+  runner-minimal:
     <<: *runner
     build:
       context: .
-      dockerfile: containers/light-mcp/Dockerfile
+      dockerfile: containers/runner-base/Dockerfile
     environment:
       RUNNER_SECRET: ${RUNNER_SECRET:?set in .env}
-      NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
 
-  runner-heavy:
+  runner-dev:
     <<: *runner
-    profiles: ["heavy"]
+    profiles: ["dev"]
     build:
       context: .
-      dockerfile: containers/studio-heavy/Dockerfile
+      dockerfile: containers/runner-dev/Dockerfile
+      additional_contexts:
+        agent-plane-runner-base:local: service:runner-minimal
     environment:
       RUNNER_SECRET: ${RUNNER_SECRET:?set in .env}
 

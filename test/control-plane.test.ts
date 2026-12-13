@@ -54,7 +54,7 @@ async function setup(t: TestContext, local = false, run: HarnessAdapter["run"] =
   const key = await Effect.runPromise(encryptionKey(randomSecret().toString("hex")));
   for (const [slug, apiKey] of [["alpha", alpha], ["beta", beta]] as const) {
     await Effect.runPromise(store.saveProject({
-      id: slug, slug, name: slug, defaultProfile: slug === "alpha" ? "studio-heavy" : "light-mcp", status: "active",
+      id: slug, slug, name: slug, defaultProfile: slug === "alpha" ? "dev" : "minimal", status: "active",
       apiKeyHash: hash(apiKey), apiKeyPrefix: "", mcpUrls: ["https://example.test/mcp"], webhookUrl: null,
       webhookSecretEnc: await Effect.runPromise(seal(key, slug, "webhook_secret", secrets[2]!)),
       monthlyBudgetNanos: null, monthSpendNanos: 0, providerKeysEnc: null, revision: 0, createdAt: "", updatedAt: "",

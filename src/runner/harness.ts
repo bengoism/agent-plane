@@ -1,3 +1,4 @@
+import type { RunnerPolicy } from "../contracts/environments.ts";
 import { Context, Effect, type Layer, type Scope } from "effect";
 import type { HarnessKind, NormalizedRunEvent, RunConfig, RunSummary, Usage } from "../contracts/index.ts";
 import { BudgetExceededError, HarnessError, McpProxyError, RunCancelledError, RunTimeoutError,
@@ -6,6 +7,7 @@ import { BudgetExceededError, HarnessError, McpProxyError, RunCancelledError, Ru
 export type Emit = (event: NormalizedRunEvent) => void;
 export interface RunContext {
   config: RunConfig;
+  environment?: RunnerPolicy;
   apiKey?: string;
   signal?: AbortSignal;
   trace?: (record: unknown) => void;

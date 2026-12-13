@@ -6,7 +6,7 @@ import { Harness, withDeadline, type Emit, type RunContext } from "./harness.ts"
 
 interface Transport {
   secret: string;
-  target(config: RunConfig): {
+  target(config: RunConfig, policy?: RunContext["environment"]): {
     origin: string;
     turn?: string;
     fetch(request: Request): Promise<Response>;
@@ -16,7 +16,7 @@ interface Transport {
 export const runnerTransport = (secret: string, origins: Partial<Record<ContainerProfile, string>>): Transport => ({
   secret,
   target({ containerProfile }) {
-    const origin = origins[containerProfile];
+    const origin = Object.hasOwn(origins, containerProfile) ? origins[containerProfile] : undefined;
     // Follow-ups reuse a run ID on the same long-lived server.
     return origin ? { origin, turn: crypto.randomUUID(), fetch: request => fetch(request, { redirect: "error" }) } : undefined;
   },
@@ -29,7 +29,7 @@ export const HttpContainerHarnessLayer = (kind: "codex" | "claude-sdk", transpor
       const { config } = ctx;
       const { runId } = config;
       if (config.harness !== kind || !transport.secret) return yield* new HarnessError();
-      const target = transport.target(config);
+      const target = transport.target(config, ctx.environment);
       if (!target) return yield* new HarnessError();
       const post = (path: string, signal: AbortSignal, body?: string) =>
         target.fetch(new Request(target.origin + "/internal/runs" + path, { method: "POST", signal, body,

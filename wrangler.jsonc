@@ -13,21 +13,22 @@
   "durable_objects": {
     "bindings": [
       { "name": "CONTROL", "class_name": "ControlCoordinator" },
-      { "name": "STUDIO_HEAVY", "class_name": "StudioHeavyContainer" },
-      { "name": "LIGHT_MCP", "class_name": "LightMcpContainer" }
+      { "name": "RUNNER", "class_name": "RunnerContainer" }
     ]
   },
   "migrations": [{
     "tag": "v1", "new_sqlite_classes": ["ControlCoordinator", "StudioHeavyContainer", "LightMcpContainer"]
+  }, {
+    "tag": "v2", "new_sqlite_classes": ["RunnerContainer"], "deleted_classes": ["StudioHeavyContainer", "LightMcpContainer"]
   }],
-  "containers": [
-    {
-      "class_name": "StudioHeavyContainer", "scheduling_policy": "durable_object",
-      "images": { "base": { "dockerfile": "./containers/studio-heavy/Dockerfile", "build_context": "." } }
-    },
-    {
-      "class_name": "LightMcpContainer", "scheduling_policy": "durable_object",
-      "images": { "base": { "dockerfile": "./containers/light-mcp/Dockerfile", "build_context": "." } }
+  "build": {
+    "command": "docker build --platform linux/amd64 -t agent-plane-runner-base:local -f containers/runner-base/Dockerfile ."
+  },
+  "containers": [{
+    "class_name": "RunnerContainer", "scheduling_policy": "durable_object",
+    "images": {
+      "minimal": { "dockerfile": "./containers/runner-base/Dockerfile", "build_context": "." },
+      "dev": { "dockerfile": "./containers/runner-dev/Dockerfile", "build_context": "." }
     }
-  ]
+  }]
 }

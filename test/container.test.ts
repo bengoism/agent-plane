@@ -8,13 +8,14 @@ import type { NormalizedRunEvent, RunConfig } from "../src/contracts/index.ts";
 import { workerWebhooks } from "../src/worker/destination.ts";
 import { WebhookDispatcher } from "../src/server/dispatcher.ts";
 import { createContainerServer, relay } from "../src/runner/container-server.ts";
-import { HttpContainerHarnessLayer, runnerTransport } from "../src/runner/http-container-harness.ts";
+import { selfHostConfig } from "../src/server/self-host.ts";
 import { Harness, runHarness, type HarnessAdapter } from "../src/runner/harness.ts";
-import { CloudflareContainerHarnessLayer, type ContainerBinding } from "../src/worker/container-harness.ts";
+import { CloudflareContainerHarnessLayer, egress, permits, webhookStart, type ContainerBinding } from "../src/worker/container-harness.ts";
 
 const secret = crypto.randomUUID();
+const environment = { imageRef: "dev", egressMode: "restricted", resourceTier: "standard-2", allowedHosts: [] } as const;
 const config: RunConfig = { runId: "demo", model: "gpt-6.3-astra", harness: "codex",
-  containerProfile: "studio-heavy", mcpServers: [], budget: { maxUsd: 1, softWarnUsd: 0.8, timeoutMs: 5000 }, prompt: "go" };
+  containerProfile: "dev", mcpServers: [], budget: { maxUsd: 1, softWarnUsd: 0.8, timeoutMs: 5000 }, prompt: "go" };
 
 async function setup(t: TestContext, run: HarnessAdapter["run"]) {
   const app = createContainerServer(secret, {
@@ -31,11 +32,12 @@ async function setup(t: TestContext, run: HarnessAdapter["run"]) {
   const binding = (name: string): ContainerBinding => ({
     getByName: () => ({ fetch(req) {
       const path = new URL(req.url).pathname;
-      paths.push(name + path);
+      const policy = req.headers.get("x-runner-policy");
+      paths.push((policy ? JSON.parse(policy).imageRef : name) + path);
       return fetch(new Request(url + path, req));
     } }),
   });
-  const env = { RUNNER_SECRET: secret, STUDIO_HEAVY: binding("studio"), LIGHT_MCP: binding("light") };
+  const env = { RUNNER_SECRET: secret, RUNNER: binding("runner") };
   return { env, url, paths, server: app.server };
 }
 
@@ -94,14 +96,14 @@ test("Worker selects both profiles and consumes normalized NDJSON plus masked tr
   }));
   for (const harness of ["codex", "claude-sdk"] as const) {
     const events: NormalizedRunEvent[] = [], trace: unknown[] = [];
-    const body = harness === "codex" ? config : { ...config, harness, model: "claude-sonnet-5-5", containerProfile: "light-mcp" as const };
-    const summary = await Effect.runPromise(runHarness({ config: body, apiKey, trace: v => trace.push(v) }, e => events.push(e))
+    const body = harness === "codex" ? config : { ...config, harness, model: "claude-sonnet-5-5", containerProfile: "minimal" as const };
+    const summary = await Effect.runPromise(runHarness({ config: body, environment: { ...environment, imageRef: body.containerProfile }, apiKey, trace: v => trace.push(v) }, e => events.push(e))
       .pipe(Effect.provide(CloudflareContainerHarnessLayer(harness, env))));
     assert.equal(summary.outcome, "completed");
     assert.equal(events[0]?.type === "text" && events[0].text, "åäö");
     assert.deepEqual(trace, [{ foo: "[redacted]", nested: "[redacted]" }]);
   }
-  assert.deepEqual(paths, ["studio/internal/runs", "light/internal/runs"]);
+  assert.deepEqual(paths, ["dev/internal/runs", "minimal/internal/runs"]);
 });
 
 test("interrupt sends cancel, awaits the container finalizer and drains late TERM usage", async t => {
@@ -117,11 +119,11 @@ test("interrupt sends cancel, awaits the container finalizer and drains late TER
     return yield* Effect.never;
   }));
   const events: NormalizedRunEvent[] = [];
-  const fiber = Effect.runFork(runHarness({ config }, e => events.push(e))
+  const fiber = Effect.runFork(runHarness({ config, environment }, e => events.push(e))
     .pipe(Effect.provide(CloudflareContainerHarnessLayer("codex", env))));
   await started.promise;
   await Effect.runPromise(Fiber.interrupt(fiber));
-  assert.deepEqual(paths, ["studio/internal/runs", "studio/internal/runs/demo/cancel"]);
+  assert.deepEqual(paths, ["dev/internal/runs", "dev/internal/runs/demo/cancel"]);
   assert(released);
   assert.equal(events[0]?.type === "usage" && events[0].usage.costUsdNanos, 1600000);
 });
@@ -129,11 +131,34 @@ test("interrupt sends cancel, awaits the container finalizer and drains late TER
 test("truncated NDJSON and wrong run IDs fail closed", async () => {
   for (const text of ['{"type":"text"', '{"type":"text","runId":"other","seq":1,"ts":"","text":"x"}\n', ""]) {
     const binding = { getByName: () => ({ fetch: async () => new Response(text) }) };
-    const layer = CloudflareContainerHarnessLayer("codex", { STUDIO_HEAVY: binding, LIGHT_MCP: binding, RUNNER_SECRET: secret });
+    const layer = CloudflareContainerHarnessLayer("codex", { RUNNER: binding, RUNNER_SECRET: secret });
     const received: unknown[] = [];
-    assert(await Effect.runPromise(Effect.isFailure(runHarness({ config }, e => received.push(e)).pipe(Effect.provide(layer)))));
+    assert(await Effect.runPromise(Effect.isFailure(runHarness({ config, environment }, e => received.push(e)).pipe(Effect.provide(layer)))));
     assert.equal(received.length, 0);
   }
+});
+
+test("restricted HTTPS pins origins per turn, unrestricted still denies HTTP and private host literals", () => {
+  const turn = { ...config, mcpServers: [{ name: "tools", url: "https://tools.example.org/mcp", bearerToken: "test" }] };
+  const narrow = egress(turn, { ...environment, allowedHosts: ["docs.example.org"] });
+  assert.deepEqual(narrow.hosts, ["api.openai.com", "tools.example.org", "docs.example.org"]);
+  const open = egress(turn, { ...environment, egressMode: "unrestricted" });
+  assert.deepEqual(open.hosts, ["*"]);
+  for (const host of narrow.hosts) assert(permits(new URL("https://" + host), narrow));
+  for (const name of ["api.anthropic.com", "other.example.org", "docs.example.org.evil.test"]) {
+    assert(!permits(new URL("https://" + name), narrow));
+    assert(permits(new URL("https://" + name), open));
+  }
+  for (const url of ["https://127.1", "http://docs.example.org", "https://docs.example.org:8000", "https://user@docs.example.org"]) {
+    for (const mode of [narrow, open]) assert(!permits(new URL(url), mode));
+  }
+  const absolute = new URL("https://tools.example.org./mcp");
+  const approved = egress({ ...config, mcpServers: [{ name: "tools", url: absolute.href, bearerToken: "test" }] }, environment);
+  assert(permits(absolute, approved));
+  assert(!permits(absolute, narrow));
+  assert.deepEqual(egress({ ...config, harness: "claude-sdk" }, environment).hosts, ["api.anthropic.com"]);
+  assert.deepEqual(webhookStart("minimal", secret), { image: "minimal", enableInternet: true,
+    instance: "standard-1", env: { RUNNER_SECRET: secret, WEBHOOK_ONLY: "1" } });
 });
 
 test("webhook relay gets only signed bytes and connects to the same validated IP on retries", async () => {
@@ -157,7 +182,7 @@ test("webhook relay gets only signed bytes and connects to the same validated IP
   };
   await Effect.runPromise(WebhookDispatcher.use(dispatcher => dispatcher.deliver(target, webhook,
     { type: "run.completed", status: "completed", runId: "sample", costUsdNanos: 0 })).pipe(
-    Effect.provide(workerWebhooks({ STUDIO_HEAVY: binding, RUNNER_SECRET: secret }))));
+    Effect.provide(workerWebhooks({ RUNNER: binding, RUNNER_SECRET: secret }))));
   assert.equal(received.length, 2);
   assert.equal(received[0], received[1]);
 });
@@ -184,8 +209,13 @@ test("shared HTTP runner masks BYOK traces and scopes cancellation to a single t
     turn: String(req.headers["x-runner-turn"]), key: req.headers["x-provider-api-key"]?.toString(),
   }));
   const trace: unknown[] = [];
-  const layer = HttpContainerHarnessLayer("codex", runnerTransport(secret, { "studio-heavy": url }));
-  const run = (prompt: string) => runHarness({ config: { ...config, prompt }, apiKey, trace: v => trace.push(v) },
+  const { options } = await Effect.runPromise(selfHostConfig({
+    ADMIN_TOKEN: crypto.randomUUID(), RUNNER_SECRET: secret, ENCRYPTION_KEY: "ab".repeat(32),
+    DATABASE_URL: "postgres://plane_backend:" + crypto.randomUUID() + "@postgres/plane",
+    RUNNER_ENVIRONMENTS: "minimal=http://runner-minimal:8080,custom-py=" + url,
+  }));
+  const layer = options.adapters.codex;
+  const run = (prompt: string) => runHarness({ config: { ...config, containerProfile: "custom-py", prompt }, apiKey, trace: v => trace.push(v) },
     () => {}).pipe(Effect.provide(layer));
   assert.equal((await Effect.runPromise(run("first"))).outcome, "completed");
   assert.deepEqual(trace, [{ value: "[redacted]", other: "[redacted]" }]);

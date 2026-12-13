@@ -2,7 +2,8 @@ import { access, constants, mkdir } from "node:fs/promises";
 import { isIP } from "node:net";
 import { isAbsolute } from "node:path";
 import { Effect, Layer } from "effect";
-import type { ContainerProfile } from "../contracts/index.ts";
+import { runnerOrigins } from "./runner-origins.ts";
+import type { Environment } from "../contracts/environments.ts";
 import { ProvisionError } from "../errors.ts";
 import { HttpContainerHarnessLayer, runnerTransport } from "../runner/http-container-harness.ts";
 import { encryptionKey } from "../storage/crypto.ts";
@@ -18,11 +19,10 @@ function config(env: NodeJS.ProcessEnv) {
     if (!value || !/^[!-~]{1,4096}$/.test(value)) throw invalid(name);
     return value;
   }
-  function origin(name: string) {
-    const raw = token(name);
+  function publicOrigin() {
+    const raw = token("PUBLIC_ORIGIN");
     const url = URL.parse(raw);
-    if (!url || !/^https?:\/\/[^/?#@\\]+\/?$/.test(raw) ||
-        (name === "PUBLIC_ORIGIN" && url.protocol !== "https:")) throw invalid(name);
+    if (!url || !/^https:\/\/[^/?#@\\]+\/?$/.test(raw)) throw invalid("PUBLIC_ORIGIN");
     return url.origin;
   }
 
@@ -38,19 +38,18 @@ function config(env: NodeJS.ProcessEnv) {
   if (!isIP(host) && host !== "localhost") throw invalid("HOST");
   const dir = env.TRACES_DIR ?? "/data/traces";
   if (!isAbsolute(dir) || dir.includes("\0")) throw invalid("TRACES_DIR");
-  const origins: Partial<Record<ContainerProfile, string>> = { "light-mcp": origin("RUNNER_LIGHT_URL") };
-  if (env.RUNNER_HEAVY_URL) origins["studio-heavy"] = origin("RUNNER_HEAVY_URL");
+  const origins = runnerOrigins(env.RUNNER_ENVIRONMENTS);
   const transport = runnerTransport(token("RUNNER_SECRET"), origins);
   return {
     database, dir, port: Number(port), host,
     options: {
       adminToken: token("ADMIN_TOKEN"), localInspector: false,
-      publicOrigin: env.PUBLIC_ORIGIN ? origin("PUBLIC_ORIGIN") : undefined,
+      publicOrigin: env.PUBLIC_ORIGIN ? publicOrigin() : undefined,
       platform: {
         codexApiKey: env.CODEX_API_KEY ? token("CODEX_API_KEY") : undefined,
         anthropicApiKey: env.ANTHROPIC_API_KEY ? token("ANTHROPIC_API_KEY") : undefined,
       },
-      containerProfiles: Object.keys(origins) as ContainerProfile[],
+      runnerAvailable: ({ slug }: Environment) => Object.hasOwn(origins, slug),
       adapters: {
         codex: HttpContainerHarnessLayer("codex", transport),
         "claude-sdk": HttpContainerHarnessLayer("claude-sdk", transport),

@@ -49,10 +49,10 @@ export const workerDestination = (raw: string, resolve = fetch) => Effect.tryPro
 
 // Worker fetch would resolve the name again. Delegate the pinned TLS connection
 // to the same Node transport used locally, without delegating the signing key.
-export function workerWebhooks(env: Pick<Bindings, "STUDIO_HEAVY" | "RUNNER_SECRET">) {
+export function workerWebhooks(env: Pick<Bindings, "RUNNER" | "RUNNER_SECRET">) {
   const send = delivery(({ url, address }, headers, body) => Effect.tryPromise({
     try: async signal => {
-      const relay = env.STUDIO_HEAVY.getByName("webhook-delivery");
+      const relay = env.RUNNER.getByName("webhook-delivery");
       const response = await relay.fetch(new Request("https://runner/internal/webhook", {
         method: "POST", signal, headers: { authorization: "Bearer " + env.RUNNER_SECRET, "content-type": "application/json" },
         body: JSON.stringify({ url: url.href, address, headers, body }),

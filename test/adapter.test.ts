@@ -32,7 +32,7 @@ async function fixture(t: TestContext, source: string) {
   await writeFile(exe, prefix + source, { mode: 0o700 });
   const config = {
     runId: "test", harness: "codex", model: "gpt-6.3-astra", prompt: "only stdin",
-    containerProfile: "light-mcp",
+    containerProfile: "minimal",
     mcpServers: [{ name: "test", url: "http://127.0.0.1:1", bearerToken: String(randomUUID()), headers: undefined as Record<string, string> | undefined }],
     budget: { maxUsd: 1, softWarnUsd: 0.8, timeoutMs: 5000 },
   } satisfies RunConfig;

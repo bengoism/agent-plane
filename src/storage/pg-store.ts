@@ -1,3 +1,4 @@
+import { environmentParams, environmentRow } from "./environment-row.ts";
 import { Context, Effect, Layer } from "effect";
 import postgres from "postgres";
 import { StorageError } from "../errors.ts";
@@ -95,6 +96,21 @@ export const PgStoreLayer = (source: string | Transaction) => Layer.effectContex
       if (!rows.length) throw new StorageError();
     });
   const store: ControlPlaneStore = {
+    environments: (project, slug) => scoped(project, async q =>
+      (await q("SELECT * FROM environments WHERE ($1::text IS NULL OR slug=$1) ORDER BY slug", [slug ?? null])).map(environmentRow)),
+    createEnvironment: value => admin(async q => {
+      const [row] = await q(`INSERT INTO environments(slug,name,image_ref,egress_mode,allowed_hosts,resource_tier,enabled)
+        VALUES ($1,$2,$3,$4,$5::text::jsonb,$6,$7::int::boolean) ON CONFLICT(slug) DO NOTHING RETURNING *`,
+        environmentParams(value.slug, value));
+      return row && environmentRow(row);
+    }),
+    patchEnvironment: (slug, value) => admin(async q => {
+      const [row] = await q(`UPDATE environments SET name=coalesce($2,name),image_ref=coalesce($3,image_ref),
+        egress_mode=coalesce($4,egress_mode),allowed_hosts=coalesce($5::text::jsonb,allowed_hosts),
+        resource_tier=coalesce($6,resource_tier),enabled=coalesce($7::int::boolean,enabled),updated_at=now()
+        WHERE slug=$1 RETURNING *`, environmentParams(slug, value));
+      return row && environmentRow(row);
+    }),
     projects,
     saveProject: p => admin(async q => {
       const args = [p.id, p.slug, p.name, p.defaultProfile, p.apiKeyHash.toString("hex"), p.apiKeyPrefix,

@@ -8,7 +8,7 @@ import { runHarness } from "../src/runner/harness.ts";
 
 const token = crypto.randomUUID();
 const config: RunConfig = {
-  runId: "test", harness: "claude-sdk", model: "claude-opus-5-5", containerProfile: "light-mcp",
+  runId: "test", harness: "claude-sdk", model: "claude-opus-5-5", containerProfile: "minimal",
   prompt: "hello", budget: { maxUsd: 1, softWarnUsd: 0.0001, timeoutMs: 5000 },
   mcpServers: [{ name: "books", url: "https://example.test/mcp", bearerToken: token }],
 };
