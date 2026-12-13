@@ -35,8 +35,11 @@ export const workerDestination = (raw: string, resolve = fetch) => Effect.tryPro
     }
     const addresses = (await Promise.all([1, 28].map(async type => {
       const response = await resolve("https://cloudflare-dns.com/dns-query?name=" + host + "&type=" + type,
-        { signal, redirect: "error", headers: { accept: "application/dns-json" } });
-      if (!response.ok) throw new WebhookSsrfError();
+        { signal, redirect: "manual", headers: { accept: "application/dns-json" } });
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        throw new WebhookSsrfError();
+      }
       const result = S.decodeUnknownSync(dns)(await response.json());
       if (result.Status !== 0) throw new WebhookSsrfError();
       return result.Answer?.filter(a => a.type === type).map(a => a.data) ?? [];

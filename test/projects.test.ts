@@ -44,6 +44,38 @@ test("AES-256-GCM checks canonical keys, version, tag, project and field", async
   }));
 });
 
+test("Worker follows DNS answer types through CNAMEs and accepts either address family alone", async () => {
+  const url = "https://hooks.example.com/notify";
+  const a = { type: 1, data: "8.8.8.8" }, aaaa = { type: 28, data: "2606:4700:4700::1111" };
+  for (const records of [[a], [aaaa], [a, aaaa]]) {
+    const target = await Effect.runPromise(workerDestination(url, async input => {
+      const type = Number(new URL(String(input)).searchParams.get("type"));
+      const answers = records.filter(record => record.type === type);
+      if (!answers.length) return Response.json(type === 1 ? { Status: 0 } : { Status: 0, Answer: [] });
+      return Response.json({ Status: 0, Answer: [{ type: 5, data: "alias.example.com." }, ...answers] });
+    }));
+    assert.equal(target.address, records[0]!.data);
+  }
+});
+
+test("Worker cancels non-200 DNS responses and rejects the target even if the other query succeeds", async () => {
+  for (const status of [201, 301, 302, 307, 308]) {
+    let cancelled = false;
+    const modes: RequestInit["redirect"][] = [];
+    const target = workerDestination("https://hooks.example.com", async (input, init) => {
+      modes.push(init?.redirect);
+      if (new URL(String(input)).searchParams.get("type") === "1") {
+        return Response.json({ Status: 0, Answer: [{ type: 1, data: "8.8.8.8" }] });
+      }
+      return new Response(new ReadableStream({ cancel() { cancelled = true; } }),
+        { status, headers: { location: "https://other.example.com/" } });
+    });
+    assert(await Effect.runPromise(Effect.isFailure(target)));
+    assert.deepEqual(modes, ["manual", "manual"]);
+    assert(cancelled);
+  }
+});
+
 test("Worker refuses ambiguous webhook targets, private addresses and mixed DNS answers", async () => {
   const resolve = (ips: string[]) => async () => Response.json({
     Status: 0, Answer: ips.map(data => ({ type: data.includes(":") ? 28 : 1, data })),
@@ -54,7 +86,8 @@ test("Worker refuses ambiguous webhook targets, private addresses and mixed DNS 
   for (const raw of ["http://hooks.example.com", "https://127.1", "https://localhost", "https://[::1]", "https://a.internal"]) {
     assert(await Effect.runPromise(Effect.isFailure(workerDestination(raw, publicDns))));
   }
-  for (const ip of ["10.0.0.1", "169.254.169.254", "::ffff:7f00:1", "2001:db8::1", "fd00::1"]) {
+  assert(await Effect.runPromise(Effect.isFailure(workerDestination(url, resolve([])))));
+  for (const ip of ["10.0.0.1", "169.254.169.254", "::ffff:7f00:1", "2001:0DB8::1", "fd00::1"]) {
     assert(await Effect.runPromise(Effect.isFailure(workerDestination(url, resolve(["8.8.8.8", ip])))));
   }
 });

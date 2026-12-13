@@ -48,6 +48,24 @@ function fixture(respond: (call: Call) => unknown) {
   return { calls, events, raw, run, controller, adapter };
 }
 
+test("Managed Agents rejects redirects and cancels their bodies without forwarding credentials", async () => {
+  for (const status of [301, 302, 303, 307, 308]) {
+    let cancelled = false;
+    const modes: RequestInit["redirect"][] = [];
+    const adapter = new AnthropicManagedHarnessAdapter({
+      apiKey, agentId: "agent", environmentId: "env",
+      fetch: async (_, init) => {
+        modes.push(init?.redirect);
+        return new Response(new ReadableStream({ cancel() { cancelled = true; } }),
+          { status, headers: { location: "https://other.example.com/" } });
+      },
+    });
+    assert(await Effect.runPromise(Effect.isFailure(adapter.closeSession("session"))));
+    assert.deepEqual(modes, ["manual"]);
+    assert(cancelled);
+  }
+});
+
 test("Managed Agents vault, session cap, pagination, nullable tool events, cache pricing and same-session reply", async () => {
   const first = [
     { ...idle, id: "old" }, message, { id: "s", type: "session.status_running" },
