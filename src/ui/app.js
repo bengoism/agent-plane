@@ -184,4 +184,200 @@ async function compare() {
   }
 }
 
-(route === "runs" ? detail() : route === "evals" ? compare() : list()).catch(problem);
+const projectsPath = "/v1/projects";
+async function projectApi(path = "", method = "GET", data) {
+  const result = await fetch(projectsPath + path, { method, body: JSON.stringify(data),
+    headers: { "content-type": "application/json", "x-inspector": "1" } });
+  const reply = await result.json();
+  if (!result.ok) throw new Error(reply.error ?? "Could not save project");
+  return reply;
+}
+
+function button(label, action, cls = "secondary") {
+  const node = el("button", label, cls);
+  node.type = "button";
+  node.onclick = action;
+  return node;
+}
+
+function modal(title) {
+  const dialog = el("dialog");
+  const heading = el("h2", title);
+  heading.id = "dialog-title";
+  dialog.setAttribute("aria-labelledby", heading.id);
+  dialog.append(heading);
+  dialog.onclose = () => {
+    dialog.replaceChildren();
+    dialog.remove();
+  };
+  window.addEventListener("pagehide", () => {
+    dialog.replaceChildren();
+    dialog.remove();
+  }, { once: true });
+  document.body.append(dialog);
+  return dialog;
+}
+
+function showSecrets(reply) {
+  const dialog = modal("Save your credentials");
+  dialog.append(el("p", "These values are shown once. Save them before closing this window."));
+  for (const [label, key] of [["API key", "apiKey"], ["Webhook secret", "webhookSecret"]]) {
+    if (!reply[key]) continue;
+    const value = el("code", reply[key]);
+    const copy = button("Copy", async () => {
+      try {
+        await navigator.clipboard.writeText(value.textContent);
+        copy.textContent = "Copied";
+      } catch { copy.textContent = "Select and copy manually"; }
+    });
+    dialog.append(el("small", label), group("credential", value, copy));
+  }
+  dialog.append(button("Close", () => dialog.close(), "primary"));
+  dialog.showModal();
+}
+
+function rotate(p, webhook) {
+  const title = webhook ? "Rotate webhook secret" : "Rotate API key";
+  const dialog = modal(title);
+  const error = el("p", "", "error");
+  const confirm = button(title, async () => {
+    confirm.disabled = true;
+    try {
+      const action = webhook ? "rotate-webhook-secret" : "rotate-key";
+      const result = await projectApi("/" + p.slug + "/" + action, "POST");
+      dialog.close();
+      showSecrets(result);
+      projects().catch(problem);
+    } catch (e) {
+      error.textContent = e.message;
+      confirm.disabled = false;
+    }
+  }, "primary");
+  dialog.append(el("p", "The current credential for " + p.slug + " will stop working immediately."), error,
+    group("actions", button("Cancel", () => dialog.close()), confirm));
+  dialog.showModal();
+}
+
+function editProject(p) {
+  const dialog = modal(p ? "Edit " + p.slug : "New project");
+  const form = el("form");
+  form.autocomplete = "off";
+  function field(key, label, value, type = "text", values) {
+    const wrap = el("label", label);
+    const input = el(values ? "select" : type === "textarea" ? "textarea" : "input");
+    if (values) input.append(...values.map(v => new Option(v, v)));
+    else if (type !== "textarea") input.type = type;
+    input.name = key;
+    input.value = value ?? "";
+    wrap.append(input);
+    form.append(wrap);
+    return input;
+  }
+  if (!p) {
+    const slug = field("slug", "Slug", "");
+    slug.pattern = "[a-z0-9][a-z0-9\\-]{1,48}";
+    slug.required = true;
+    slug.placeholder = "example-team";
+  }
+  const name = field("name", "Project name", p?.name);
+  name.required = true;
+  name.maxLength = 120;
+  field("defaultProfile", "Default profile", p?.defaultProfile ?? "light-mcp", "", ["light-mcp", "studio-heavy"]);
+  if (p) field("status", "Status", p.status, "", ["active", "suspended"]);
+  const budget = field("monthlyBudgetUsd", "Monthly limit · USD", p?.monthlyBudgetUsd, "number");
+  budget.min = "0.000000001";
+  budget.step = "0.000000001";
+  budget.placeholder = "Unlimited";
+  field("webhookUrl", "Webhook URL", p?.webhookUrl, "url").placeholder = "https://…";
+  const urls = field("mcpUrls", "Allowed MCP URLs · one per line", p?.mcpUrls.join("\n"), "textarea");
+  urls.parentElement.className = "wide";
+  urls.placeholder = "https://…";
+  form.append(el("h3", "Provider credentials", "wide"));
+  if (p) form.append(el("small", "Leave blank to keep saved values. Select Clear to remove one.", "wide"));
+  const credentials = [
+    ["codexApiKey", "Codex API key"], ["anthropicApiKey", "Anthropic API key"],
+    ["managedAgentId", "Managed agent ID"], ["managedEnvironmentId", "Managed environment ID"],
+  ];
+  for (const [key, title] of credentials) {
+    const input = field(key, title, "", "password");
+    input.autocomplete = "new-password";
+    if (p) {
+      const clear = el("input");
+      clear.type = "checkbox";
+      clear.name = "clear-" + key;
+      clear.onchange = () => { input.disabled = clear.checked; };
+      const label = el("label");
+      label.append(clear, " Clear");
+      input.parentElement.append(label);
+    }
+  }
+  const error = el("div", "", "wide error");
+  error.setAttribute("role", "alert");
+  const submit = el("button", p ? "Save changes" : "Create project", "primary");
+  form.append(error, group("actions wide", button("Cancel", () => dialog.close()), submit));
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(form));
+    const providerKeys = {};
+    for (const [key] of credentials) {
+      if (data["clear-" + key]) providerKeys[key] = null;
+      else if (data[key]) providerKeys[key] = data[key];
+      delete data[key];
+      delete data["clear-" + key];
+    }
+    if (Object.keys(providerKeys).length) data.providerKeys = providerKeys;
+    data.mcpUrls = data.mcpUrls.split("\n").map(v => v.trim()).filter(Boolean);
+    if (data.monthlyBudgetUsd) data.monthlyBudgetUsd = Number(data.monthlyBudgetUsd);
+    for (const key of ["webhookUrl", "monthlyBudgetUsd"]) {
+      if (data[key] === "") {
+        if (p) data[key] = null;
+        else delete data[key];
+      }
+    }
+    submit.disabled = true;
+    try {
+      const result = await projectApi(p ? "/" + p.slug : "", p ? "PATCH" : "POST", data);
+      dialog.close();
+      if (!p) showSecrets(result);
+      projects().catch(problem);
+    } catch (e) {
+      error.textContent = e.message;
+      submit.disabled = false;
+    }
+  };
+  dialog.append(form);
+  dialog.showModal();
+}
+
+const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 9 });
+async function projects() {
+  const { projects: items } = await projectApi();
+  const grid = group("compare");
+  main.replaceChildren(heading("Projects", button("New project", () => editProject(), "primary")), grid);
+  if (!items.length) grid.append(el("p", "Create a project to issue your first API key.", "empty panel"));
+  for (const p of items) {
+    const { codexByok, anthropicByok, anthropicManaged } = p.providers;
+    const spend = usd.format(p.monthSpendUsd);
+    const card = group("panel project",
+      group("heading", el("h2", p.name), status(p.status), button("Edit", () => editProject(p))),
+      group("context", link(p.slug, "/ui?project=" + encodeURIComponent(p.slug)), p.defaultProfile,
+        el("code", p.apiKeyPrefix ? p.apiKeyPrefix + "…" : "No prefix")),
+      group("providers", metric("Codex", codexByok ? "BYOK" : "Platform"),
+        metric("Anthropic", anthropicByok ? "BYOK" : "Platform"), metric("Managed", anthropicManaged ? "Configured" : "Off")),
+      metric("This month · UTC", spend + (p.monthlyBudgetUsd ? " of " + usd.format(p.monthlyBudgetUsd) : " · No limit")));
+    if (p.monthlyBudgetUsd) {
+      const progress = el("progress");
+      progress.setAttribute("aria-label", "Monthly spending");
+      progress.max = p.monthlyBudgetUsd;
+      progress.value = p.monthSpendUsd;
+      card.append(progress);
+    }
+    card.append(metric("Allowed MCP URLs", p.mcpUrls.join("\n") || "None"), metric("Webhook", p.webhookUrl || "Off"),
+      group("actions", button("Rotate API key", () => rotate(p, false)),
+        button("Rotate webhook secret", () => rotate(p, true))));
+    grid.append(card);
+  }
+}
+
+document.querySelector(route === "projects" ? 'nav a[href="/ui/projects"]' : "nav a:not(.brand)").setAttribute("aria-current", "page");
+(route === "projects" ? projects() : route === "runs" ? detail() : route === "evals" ? compare() : list()).catch(problem);

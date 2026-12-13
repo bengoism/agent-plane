@@ -61,10 +61,13 @@ test("internal runner authenticates both POST routes and cancels a partially rec
 });
 
 test("Worker selects both profiles and consumes normalized NDJSON plus masked trace frames", async t => {
+  const apiKey = crypto.randomUUID();
   const { env, paths } = await setup(t, (ctx, emit) => Effect.sync(() => {
+    assert(ctx.apiKey === apiKey);
+    assert(!JSON.stringify(ctx.config).includes(apiKey));
     const { runId } = ctx.config;
     const summary = { runId, durationMs: 10, outcome: "completed" as const, usage: emptyUsage() };
-    ctx.trace?.({ foo: secret });
+    ctx.trace?.({ foo: secret, nested: apiKey });
     emit({ runId, type: "text", text: "åäö", ts: "", seq: 1 });
     emit({ ...summary, type: "run.completed", ts: "", seq: 2 });
     return summary;
@@ -72,11 +75,11 @@ test("Worker selects both profiles and consumes normalized NDJSON plus masked tr
   for (const harness of ["codex", "claude-sdk"] as const) {
     const events: NormalizedRunEvent[] = [], trace: unknown[] = [];
     const body = harness === "codex" ? config : { ...config, harness, model: "claude-sonnet-5-5", containerProfile: "light-mcp" as const };
-    const summary = await Effect.runPromise(runHarness({ config: body, trace: v => trace.push(v) }, e => events.push(e))
+    const summary = await Effect.runPromise(runHarness({ config: body, apiKey, trace: v => trace.push(v) }, e => events.push(e))
       .pipe(Effect.provide(CloudflareContainerHarnessLayer(harness, env))));
     assert.equal(summary.outcome, "completed");
     assert.equal(events[0]?.type === "text" && events[0].text, "åäö");
-    assert.deepEqual(trace, [{ foo: "[redacted]" }]);
+    assert.deepEqual(trace, [{ foo: "[redacted]", nested: "[redacted]" }]);
   }
   assert.deepEqual(paths, ["studio/internal/runs", "light/internal/runs"]);
 });

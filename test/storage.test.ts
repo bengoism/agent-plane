@@ -11,12 +11,13 @@ import { StorageError } from "../src/errors.ts";
 import { emptyUsage } from "../src/contracts/usage.ts";
 import { hash } from "../src/server/config.ts";
 import { ControlPlaneStore, TraceBlobStore, type Run } from "../src/storage/index.ts";
-import { PgStoreLayer, ProjectDirectory, type Transaction } from "../src/storage/pg-store.ts";
+import { encryptionKey, randomSecret } from "../src/storage/crypto.ts";
+import { PgStoreLayer, type Transaction } from "../src/storage/pg-store.ts";
 import { R2BlobStore, R2BlobStoreLayer, type Bucket } from "../src/storage/r2-store.ts";
 
 export async function database() {
   const db = new PGlite();
-  for (const name of ["0001_init", "0002_runtime"]) {
+  for (const name of ["0001_init", "0002_runtime", "0003_self_serve_projects"]) {
     await db.exec(await readFile(new URL("../migrations/" + name + ".sql", import.meta.url), "utf8"));
   }
   await db.exec(`CREATE ROLE backend NOINHERIT;
@@ -43,7 +44,7 @@ test("Postgres directory, atomic cursor, usage, eval, cleanup and RLS under a no
     createdAt: ts, startedAt: ts, metadata: { name: "x' OR true --" }, durationMs: 0, lastSeq: 0, toolCalls: 0 };
   await Effect.runPromise(Effect.gen(function*() {
     const store = yield* ControlPlaneStore;
-    const directory = yield* (yield* ProjectDirectory);
+    const directory = yield* store.projects();
     assert.deepEqual(directory[0]?.apiKeyHash, hash("a"));
     yield* store.create(run);
     yield* store.create({ ...run, harness: "codex", id: crypto.randomUUID(), traceBlobKey: "other" });
@@ -84,6 +85,8 @@ test("Postgres directory, atomic cursor, usage, eval, cleanup and RLS under a no
   assert.equal((await db.query("SELECT * FROM projects")).rows.length, 0);
   await db.exec("SET app.project_id = 'id-b'");
   assert.deepEqual((await db.query("SELECT slug FROM projects")).rows, [{ slug: "b" }]);
+  await assert.rejects(db.query("UPDATE projects SET name='changed'"), /permission denied/);
+  await assert.rejects(db.query("INSERT INTO projects DEFAULT VALUES"), /permission denied/);
   assert.equal((await db.query("SELECT * FROM agent_run_events")).rows.length, 0);
   assert.equal((await db.query("UPDATE agent_runs SET status='failed' WHERE id=$1 RETURNING id", [id])).rows.length, 0);
   await assert.rejects(db.query("INSERT INTO agent_run_events VALUES ($1,3,now(),'text','{}')", [id]), /row-level security/);
@@ -126,8 +129,6 @@ test("Fetch → SDK → PG/R2 handles auth rotation, multi-turn totals, Last-Eve
     },
     close() {},
   }));
-  const refresh = Context.get(context, ProjectDirectory).pipe(Effect.map(rows =>
-    rows.map(row => ({ ...row, lockDestinations: true, adapters: { "claude-sdk": adapter } }))));
   const files = new Map<string, Uint8Array>();
   const r2 = R2BlobStoreLayer({
     async put(key, value) { files.set(key, value); },
@@ -137,8 +138,9 @@ test("Fetch → SDK → PG/R2 handles auth rotation, multi-turn totals, Last-Eve
     },
     async delete(key) { files.delete(key); },
   });
-  const app = await createFetchHandler({ projects: await Effect.runPromise(refresh), adminToken: "inspector" },
-    Layer.merge(Layer.succeedContext(context), r2), NodeWebhooks, async file => file, refresh);
+  const app = await createFetchHandler({ encryptionKey: await Effect.runPromise(encryptionKey(randomSecret().toString("hex"))),
+    platform: { anthropicApiKey: crypto.randomUUID() }, adapters: { "claude-sdk": adapter }, adminToken: "inspector" },
+    Layer.merge(Layer.succeedContext(context), r2), NodeWebhooks, async file => file);
   t.after(() => Effect.runPromise(app.dispose));
   const call = (path: string, key: string, body?: unknown, after = 0) => app.fetch(new Request("https://test" + path, {
     method: body ? "POST" : "GET",

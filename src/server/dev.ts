@@ -1,38 +1,33 @@
-import { randomBytes } from "node:crypto";
-import { AnthropicManagedHarnessAdapter } from "../runner/anthropic-managed-adapter.ts";
+import { Effect } from "effect";
 import { registry } from "../runner/registry.ts";
+import { encryptionKey } from "../storage/crypto.ts";
+import { ControlPlaneStore } from "../storage/index.ts";
 import { LocalStoreLayer } from "../storage/local-store.ts";
-import { hash, type Project } from "./config.ts";
 import { createControlServer } from "./http.ts";
+import { provision } from "./projects.ts";
+import { NodeWebhooks } from "./webhooks.ts";
 
 const env = process.env;
 const dir = env.AGENT_PLANE_DIR ?? ".agent-plane";
-const projects = ["bengt", "zaga"].map((slug): Project => {
-  const setting = (key: string) => env[slug.toUpperCase() + "_" + key];
-  const apiKey = env.ANTHROPIC_API_KEY;
-  const agentId = setting("AGENT_ID");
-  const environmentId = setting("ENVIRONMENT_ID");
-  return {
-    slug, apiKeyHash: hash(setting("API_KEY") || randomBytes(32).toString("hex")),
-    defaultProfile: slug === "bengt" ? "studio-heavy" : "light-mcp",
-    mcpUrls: setting("MCP_URLS")?.split(","),
-    webhookSecret: setting("WEBHOOK_SECRET"), webhookUrl: setting("WEBHOOK_URL"),
-    adapters: {
-      ...registry,
-      "anthropic-managed": apiKey && agentId && environmentId
-        ? AnthropicManagedHarnessAdapter.layer({ apiKey, agentId, environmentId }) : undefined,
-    },
-  };
+if (!env.ADMIN_TOKEN) throw new Error("Set ADMIN_TOKEN");
+const key = await Effect.runPromise(encryptionKey(env.ENCRYPTION_KEY ?? "")).catch(() => {
+  throw new Error("Set ENCRYPTION_KEY to 32 bytes encoded as base64 or hex");
 });
+const storage = LocalStoreLayer(dir);
+await Effect.runPromise(Effect.gen(function*() {
+  const store = yield* ControlPlaneStore;
+  if (!(yield* store.projects()).length) {
+    yield* provision(key, { slug: "demo", name: "Demo", defaultProfile: "light-mcp" });
+  }
+}).pipe(Effect.provide(storage), Effect.provide(NodeWebhooks)));
 
-const options = { projects, localInspector: true, adminToken: env.AGENT_PLANE_ADMIN_TOKEN };
-const app = await createControlServer(options, LocalStoreLayer(dir));
+const app = await createControlServer({
+  encryptionKey: key, adapters: registry, adminToken: env.ADMIN_TOKEN,
+  platform: { codexApiKey: env.CODEX_API_KEY, anthropicApiKey: env.ANTHROPIC_API_KEY },
+}, storage);
 app.server.listen(Number(env.PORT ?? 8787), "127.0.0.1", () => {
   const address = app.server.address();
   if (address && typeof address !== "string") console.log("http://127.0.0.1:" + address.port + "/ui");
 });
-async function stop() {
-  await app.close();
-}
-process.once("SIGTERM", stop);
-process.once("SIGINT", stop);
+process.once("SIGTERM", app.close);
+process.once("SIGINT", app.close);

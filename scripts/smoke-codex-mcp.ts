@@ -28,7 +28,7 @@ function page() {
   };
   return {
     expected: colors.map(([name]) => name).join(" "),
-    // Zaga toolJsonWithImage (6797985c). No answer in the metadata.
+    // Synthetic vision response. No answer in the metadata.
     content: [
       { type: "text", text: JSON.stringify(metadata, null, 2) },
       { type: "image", data: bytes.toString("base64"), mimeType: "image/jpeg" },
@@ -42,7 +42,7 @@ process.once("SIGTERM", () => controller.abort());
 
 async function smoke(vision: boolean) {
   const tool = vision ? "inspect_page" : "get_brand_rules";
-  const runId = vision ? "zaga" : "bengt";
+  const runId = vision ? "vision-demo" : "brand-demo";
   const rule = randomBytes(6).toString("hex");
   const { expected, content } = vision ? page() : {
     expected: rule, content: [{ type: "text", text: JSON.stringify({ brand_code: rule }) }],
@@ -104,8 +104,8 @@ async function smoke(vision: boolean) {
         mcpServers: [{ name: runId, url, bearerToken: token }],
         budget: { maxUsd: 0.5, softWarnUsd: 0.4, timeoutMs: 45_000 },
         prompt: vision
-          ? "Call zaga inspect_page once with pageNumber 1. Reply ONLY with the six equal vertical stripe colors from left to right, uppercase English words separated by spaces. If no image reply NO_IMAGE."
-          : "Call bengt get_brand_rules once. Reply ONLY with the exact brand_code.",
+          ? "Call vision-demo inspect_page once with pageNumber 1. Reply ONLY with the six equal vertical stripe colors from left to right, uppercase English words separated by spaces. If no image reply NO_IMAGE."
+          : "Call brand-demo get_brand_rules once. Reply ONLY with the exact brand_code.",
       },
     }, event => events.push(event)).pipe(Effect.provide(CodexHarnessAdapter.layer())));
     const last = events.findLast(e => e.type === "text");

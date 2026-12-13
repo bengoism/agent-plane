@@ -50,7 +50,9 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
     const { runId } = config;
     if (cancelled.has(runId) || active.has(runId) || closing || res.destroyed) return res.writeHead(409).end();
     const layer = adapters[input.value.harness];
-    const secrets = [secret, process.env.CODEX_API_KEY ?? "", process.env.ANTHROPIC_API_KEY ?? "",
+    const apiKey = req.headers["x-provider-api-key"];
+    if (Array.isArray(apiKey)) return res.writeHead(400).end();
+    const secrets = [secret, apiKey ?? "", process.env.CODEX_API_KEY ?? "", process.env.ANTHROPIC_API_KEY ?? "",
       ...config.mcpServers.flatMap(s => [s.bearerToken, ...Object.values(s.headers ?? {})])];
     res.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-store" });
     res.flushHeaders();
@@ -59,7 +61,7 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
       if (res.writableLength > 8_000_000) { res.destroy(); return; }
       res.write(JSON.stringify(value) + "\n");
     };
-    const fiber = runtime.runFork(runHarness({ config, secrets,
+    const fiber = runtime.runFork(runHarness({ config, secrets, apiKey,
       trace: raw => write({ trace: redact(raw, secrets) }),
     }, write).pipe(Effect.provide(layer), Effect.asVoid, Effect.catchCause(() => Effect.void)));
     active.set(runId, fiber);

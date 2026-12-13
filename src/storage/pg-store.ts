@@ -2,7 +2,9 @@ import { Context, Effect, Layer } from "effect";
 import postgres from "postgres";
 import { StorageError } from "../errors.ts";
 import type { NormalizedRunEvent } from "../contracts/index.ts";
-import { ControlPlaneStore, type CleanupHandle, type Run } from "./index.ts";
+import { ControlPlaneStore, type ProjectFilter, type CleanupHandle, type Run } from "./index.ts";
+
+import { number, projectRow, time } from "./project-row.ts";
 
 type Param = string | number | null;
 type Row = Record<string, unknown>;
@@ -29,23 +31,7 @@ function hyperdrive(url: string): Transaction {
   }));
 }
 
-export interface ProjectRecord {
-  id: string;
-  slug: string;
-  defaultProfile: Run["profile"];
-  apiKeyHash: Buffer;
-  webhookUrl?: string;
-}
-
-export const ProjectDirectory = Context.Service<Effect.Effect<readonly ProjectRecord[], StorageError>>("agent-plane/ProjectDirectory");
-
 const select = "SELECT r.*, p.slug FROM agent_runs r JOIN projects p ON p.id=r.project_id";
-const time = (value: unknown) => new Date(String(value instanceof Date ? value.toISOString() : value)).toISOString();
-function number(value: unknown) {
-  const n = Number(value);
-  if (!Number.isSafeInteger(n) || n < 0) throw new StorageError();
-  return n;
-}
 function snapshot(r: Row): Run {
   return {
     id: String(r.id), project: String(r.slug), model: String(r.model), profile: r.profile as Run["profile"],
@@ -69,18 +55,27 @@ export const PgStoreLayer = (source: string | Transaction) => Layer.effectContex
     return work(q);
   });
   const ids = new Map<string, string>();
-  const projects = admin(async q => (await q(`SELECT id, slug, default_profile, webhook_url,
-      encode(api_key_hash,'hex') AS digest FROM projects ORDER BY slug`)).map((r): ProjectRecord => ({
-    id: String(r.id), slug: String(r.slug), defaultProfile: r.default_profile as Run["profile"],
-    apiKeyHash: Buffer.from(String(r.digest), "hex"), webhookUrl: r.webhook_url as string ?? undefined,
-  }))).pipe(Effect.tap(rows => Effect.sync(() => {
+  const projects = ({ slug, digest, includeReservations }: ProjectFilter = {}) => admin(async q => {
+    const rows = await q(`SELECT p.id,p.slug,p.name,p.status,p.default_profile,p.api_key_prefix,
+        p.mcp_urls,p.webhook_url,p.provider_flags,p.monthly_budget_nanodollars,p.created_at,p.updated_at,p.revision,
+        encode(p.api_key_hash,'hex') AS digest,encode(p.webhook_secret_enc,'hex') AS hook,
+        encode(p.provider_keys_enc,'hex') AS keys_enc,
+        (SELECT coalesce(sum(CASE WHEN $3::boolean AND status='running'
+          THEN greatest(cost_nanodollars,max_usd_nanodollars) ELSE cost_nanodollars END),0) FROM agent_runs WHERE project_id=p.id
+          AND created_at >= date_trunc('month',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+          AND created_at < (date_trunc('month',now() AT TIME ZONE 'UTC') + interval '1 month') AT TIME ZONE 'UTC') AS spend
+      FROM projects p WHERE ($1::text IS NULL OR slug=$1)
+        AND ($2::text IS NULL OR api_key_hash=decode($2,'hex')) ORDER BY slug`,
+      [slug ?? null, digest?.toString("hex") ?? null, includeReservations ? "true" : "false"]);
+    return rows.map(projectRow);
+  }).pipe(Effect.tap(rows => Effect.sync(() => {
     for (const { slug, id } of rows) {
       // Never silently rebind live jobs to a different tenant.
       if (ids.has(slug) && ids.get(slug) !== id) throw new StorageError();
       ids.set(slug, id);
     }
   })));
-  yield* projects;
+  yield* projects();
   function scoped<A>(project: string | undefined, work: (q: Query, id: string | null) => Promise<A>) {
     if (project === undefined) return admin(q => work(q, null));
     const id = ids.get(project) ?? "";
@@ -99,6 +94,22 @@ export const PgStoreLayer = (source: string | Transaction) => Layer.effectContex
       if (!rows.length) throw new StorageError();
     });
   const store: ControlPlaneStore = {
+    projects,
+    saveProject: p => admin(async q => {
+      const args = [p.id, p.slug, p.name, p.defaultProfile, p.apiKeyHash.toString("hex"), p.apiKeyPrefix,
+        JSON.stringify(p.mcpUrls), p.webhookUrl, p.webhookSecretEnc?.toString("hex") ?? null,
+        p.providerKeysEnc?.toString("hex") ?? null, JSON.stringify(p.providers), p.monthlyBudgetNanos, p.status];
+      const rows = p.revision === 0
+        ? await q(`INSERT INTO projects(id,slug,name,default_profile,api_key_hash,api_key_prefix,mcp_urls,
+            webhook_url,webhook_secret_enc,provider_keys_enc,provider_flags,monthly_budget_nanodollars,status)
+          VALUES ($1,$2,$3,$4,decode($5,'hex'),$6,$7::text::jsonb,$8,decode($9,'hex'),decode($10,'hex'),
+            $11::text::jsonb,$12,$13) ON CONFLICT DO NOTHING RETURNING id`, args)
+        : await q(`UPDATE projects SET name=$3,default_profile=$4,api_key_hash=decode($5,'hex'),api_key_prefix=$6,
+            mcp_urls=$7::text::jsonb,webhook_url=$8,webhook_secret_enc=decode($9,'hex'),provider_keys_enc=decode($10,'hex'),
+            provider_flags=$11::text::jsonb,monthly_budget_nanodollars=$12,status=$13,updated_at=now(),revision=revision+1
+          WHERE id=$1 AND slug=$2 AND revision=$14 RETURNING id`, [...args, p.revision]);
+      return rows.length === 1;
+    }),
     create: run => scoped(run.project, async (q, id) => {
       await q(`INSERT INTO agent_runs(id,project_id,harness,model,profile,status,eval_group_id,
         max_usd_nanodollars,trace_blob_key,metadata_json,started_at,created_at)
@@ -112,7 +123,7 @@ export const PgStoreLayer = (source: string | Transaction) => Layer.effectContex
       return row && snapshot(row);
     }),
     list: filters => scoped(filters.project, async (q, id) => (await q(select + `
-      WHERE ($1::text IS NULL OR project_id=$1) AND ($2::text IS NULL OR status=$2)
+      WHERE ($1::text IS NULL OR project_id=$1) AND ($2::text IS NULL OR r.status=$2)
         AND ($3::text IS NULL OR harness=$3) AND ($4::text IS NULL OR eval_group_id=$4)
       ORDER BY r.created_at DESC,r.id LIMIT $5`, [id, filters.status ?? null, filters.harness ?? null,
         filters.evalGroupId ?? null, filters.limit ?? null])).map(snapshot)),
@@ -140,5 +151,5 @@ export const PgStoreLayer = (source: string | Transaction) => Layer.effectContex
     handles: () => admin(async q => (await q("SELECT cleanup_handle FROM agent_runs WHERE cleanup_handle IS NOT NULL"))
       .map(row => row.cleanup_handle as CleanupHandle)),
   };
-  return Context.make(ControlPlaneStore, store).pipe(Context.add(ProjectDirectory, projects));
+  return Context.make(ControlPlaneStore, store);
 }));

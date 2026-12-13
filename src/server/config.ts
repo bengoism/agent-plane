@@ -1,40 +1,25 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
 import { Effect, Schema as S } from "effect";
 import { ValidationError } from "../errors.ts";
 import { label, RunContract } from "../contracts/index.ts";
 import type { HarnessLayer } from "../runner/harness.ts";
-import type { Harness } from "../storage/index.ts";
-import { mask } from "../runner/redact.ts";
-
-export interface Project {
-  slug: string;
-  apiKeyHash: Buffer;
-  defaultProfile: "light-mcp" | "studio-heavy";
-  lockDestinations?: boolean;
-  mcpUrls?: string[];
-  webhookUrl?: string;
-  webhookSecret?: string;
-  adapters: Partial<Record<Harness, HarnessLayer>>;
-}
+import type { ProjectRecord } from "../storage/index.ts";
 
 export interface Options {
-  projects: Project[];
+  encryptionKey: CryptoKey;
+  platform?: { codexApiKey?: string; anthropicApiKey?: string };
+  adapters: Partial<Record<"codex" | "claude-sdk", HarnessLayer>>;
+  managed?: HarnessLayer;
   adminToken?: string;
   localInspector?: boolean;
   allowLocalWebhooks?: boolean;
 }
 
 export const hash = (value: string) => createHash("sha256").update(value).digest();
-export function authenticate(token: string, projects: Project[]) {
-  const digest = hash(token);
-  let project: Project | undefined;
-  for (const p of projects) if (timingSafeEqual(digest, p.apiKeyHash)) project = p;
-  return token ? project : undefined;
-}
 
 const fields = RunContract.fields;
 export const message = S.Struct({ text: fields.prompt });
-const money = (usd: number) => Number.isSafeInteger(Math.round(usd * 1e9)) && Math.round(usd * 1e9) / 1e9 === usd;
+export const money = (usd: number) => Number.isSafeInteger(Math.round(usd * 1e9)) && Math.round(usd * 1e9) / 1e9 === usd;
 export const create = S.Struct({
   harness: fields.harness,
   model: S.Literals(["gpt-6.3-astra", "claude-opus-5-5", "claude-sonnet-5-5"]),
@@ -52,13 +37,10 @@ export const create = S.Struct({
   S.makeFilter(v => v.mcpServers.every(s => Object.keys(s.headers ?? {}).length <= 8)),
 );
 
-export const validateInput = Effect.fnUntraced(function*(input: typeof create.Type, project: Project, secrets: string[]) {
-  if (project.lockDestinations && ((input.profile && input.profile !== project.defaultProfile) ||
+export const validateInput = Effect.fnUntraced(function*(input: typeof create.Type, project: ProjectRecord, allowLocal = false) {
+  if ((input.profile && input.profile !== project.defaultProfile) || (!allowLocal &&
       (input.webhookUrl && input.webhookUrl !== project.webhookUrl))) {
     return yield* new ValidationError({ message: "Invalid request" });
-  }
-  if (input.evalGroupId && mask(input.evalGroupId, secrets) !== input.evalGroupId) {
-    return yield* new ValidationError({ message: "Invalid eval group" });
   }
   for (const server of input.mcpServers) {
     if (!server.url.startsWith("https://") || !project.mcpUrls?.includes(server.url)) {

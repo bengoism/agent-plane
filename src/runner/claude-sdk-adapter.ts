@@ -62,7 +62,7 @@ export class ClaudeSdkHarnessAdapter implements HarnessAdapter {
       return yield* new ValidationError({ message: "Invalid request" });
     }
     const start = performance.now(), factory = this.factory;
-    const secrets = [...ctx.secrets ?? [], process.env.ANTHROPIC_API_KEY ?? "",
+    const secrets = [...ctx.secrets ?? [], ctx.apiKey ?? process.env.ANTHROPIC_API_KEY ?? "",
       ...mcpServers.flatMap(s => [s.bearerToken, ...Object.values(s.headers ?? {})])];
     let seq = 0, warned = false, lastText = "";
     let usage = emptyUsage();
@@ -157,7 +157,7 @@ export class ClaudeSdkHarnessAdapter implements HarnessAdapter {
       const options: Options = {
         cwd: home, model, abortController, maxBudgetUsd: budget.maxUsd, persistSession: false,
         env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: home,
-          NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS, ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+          NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS, ANTHROPIC_API_KEY: ctx.apiKey ?? process.env.ANTHROPIC_API_KEY,
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
         tools: ["Agent"], allowedTools: ["Agent", ...mcpServers.map(s => "mcp__" + s.name)],
         permissionMode: "dontAsk", settingSources: [], strictMcpConfig: true, mcpServers: servers,

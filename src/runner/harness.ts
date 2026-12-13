@@ -6,6 +6,7 @@ import { BudgetExceededError, HarnessError, McpProxyError, RunCancelledError, Ru
 export type Emit = (event: NormalizedRunEvent) => void;
 export interface RunContext {
   config: RunConfig;
+  apiKey?: string;
   signal?: AbortSignal;
   trace?: (record: unknown) => void;
   secrets?: string[];

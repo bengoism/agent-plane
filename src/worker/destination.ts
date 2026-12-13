@@ -1,0 +1,47 @@
+import { Effect, Schema as S } from "effect";
+import { WebhookSsrfError } from "../errors.ts";
+
+const dns = S.Struct({
+  Status: S.Int,
+  Answer: S.optionalKey(S.Array(S.Struct({ type: S.Int, data: S.String }))),
+});
+
+// Workers fetch uses the public network. Keep the approved HTTPS URL fixed,
+// reject non-public DNS answers at configuration and dispatch, never redirect.
+function publicIp(value: string) {
+  if (value.includes(":")) {
+    const host = URL.parse("https://[" + value + "]")?.hostname;
+    return !!host && /^\[[23][\da-f]{3}:/i.test(host) &&
+      !/^\[(?:2001:(?:[\da-f]{1,2}|1[\da-f]{2}|db8|):|2002:|3fff:)/i.test(host);
+  }
+  const parts = value.split(".").map(Number);
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b, c] = parts as [number, number, number, number];
+  return a !== 0 && a !== 10 && a !== 127 && a < 224 && !(a === 100 && b >= 64 && b < 128) &&
+    !(a === 169 && b === 254) && !(a === 172 && b >= 16 && b < 32) &&
+    !(a === 192 && (b === 168 || (b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99))) &&
+    !(a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) &&
+    !(a === 203 && b === 0 && c === 113) && value !== "168.63.129.16";
+}
+
+export const workerDestination = (raw: string, resolve = fetch) => Effect.tryPromise({
+  try: async signal => {
+    const url = new URL(raw);
+    const host = url.hostname;
+    if (url.protocol !== "https:" || url.username || url.password || url.hash ||
+        !/^[a-z0-9.-]+\.[a-z][a-z0-9-]*$/.test(host) || /\.(localhost|internal|local)$/.test(host)) {
+      throw new WebhookSsrfError();
+    }
+    const addresses = (await Promise.all([1, 28].map(async type => {
+      const response = await resolve("https://cloudflare-dns.com/dns-query?name=" + host + "&type=" + type,
+        { signal, redirect: "error", headers: { accept: "application/dns-json" } });
+      if (!response.ok) throw new WebhookSsrfError();
+      const result = S.decodeUnknownSync(dns)(await response.json());
+      if (result.Status !== 0) throw new WebhookSsrfError();
+      return result.Answer?.filter(a => a.type === type).map(a => a.data) ?? [];
+    }))).flat();
+    if (!addresses.length || !addresses.every(publicIp)) throw new WebhookSsrfError();
+    return { url, host, address: addresses[0]! };
+  },
+  catch: () => new WebhookSsrfError(),
+}).pipe(Effect.timeout(5000), Effect.mapError(() => new WebhookSsrfError()));

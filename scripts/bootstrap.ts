@@ -3,8 +3,9 @@ import { link, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "no
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseArgs, parseEnv } from "node:util";
-import { Effect, Schema as S } from "effect";
+import { Effect } from "effect";
 import { ProvisionError } from "../src/errors.ts";
+import { encryptionKey, seal, newCredentials } from "../src/storage/crypto.ts";
 import { hash } from "../src/server/config.ts";
 import { migrate, type MigrationDatabase } from "../src/storage/migrate.ts";
 import { runCli } from "./migrate.ts";
@@ -14,25 +15,19 @@ interface Options {
   force?: boolean;
   projects?: string[];
   password?: string;
+  encryptionKey?: string;
 }
 
 const secret = () => randomBytes(32).toString("hex");
 const fail = (message: string): never => { throw new ProvisionError({ message }); };
-const projectSettings = S.Record(S.String, S.Struct({
-  mcpUrls: S.Array(S.String), webhookSecret: S.String,
-  agentId: S.optionalKey(S.String), environmentId: S.optionalKey(S.String),
-}));
-
-function profiles(args = ["bengt,zaga"]) {
+function profiles(args: string[] = []) {
   const result = new Map<string, string>();
   for (const spec of args.flatMap(a => a.split(","))) {
     const [slug, profile] = spec.split(":");
-    const preset = slug === "bengt" ? "studio-heavy" : slug === "zaga" ? "light-mcp" : undefined;
-    if (!slug || !/^[a-z][a-z0-9-]{0,79}(?::(?:studio-heavy|light-mcp))?$/.test(spec)
-      || (!preset && !profile) || (preset && profile && preset !== profile) || result.has(slug)) {
-      fail("Use --projects bengt,zaga or --projects slug:light-mcp (one entry per slug)");
+    if (!slug || !/^[a-z0-9][a-z0-9-]{1,48}:(?:studio-heavy|light-mcp)$/.test(spec) || result.has(slug)) {
+      fail("Use --projects alpha:light-mcp,beta:studio-heavy (one entry per slug)");
     }
-    result.set(slug!, (preset ?? profile)!);
+    result.set(slug!, profile!);
   }
   return result;
 }
@@ -57,7 +52,7 @@ async function previous({ out, force }: Options, signal: AbortSignal) {
     fail("Expected an owned, private 0600 bootstrap file");
   }
   const env = parseEnv(await readFile(out, { encoding: "utf8", signal }));
-  if (!env.ADMIN_TOKEN || !env.RUNNER_SECRET || !env.PLANE_BACKEND_PASSWORD || !env.PROJECT_SETTINGS) {
+  if (!env.ADMIN_TOKEN || !env.RUNNER_SECRET || !env.PLANE_BACKEND_PASSWORD || !env.ENCRYPTION_KEY) {
     fail("Invalid bootstrap file");
   }
   return env;
@@ -85,16 +80,37 @@ export const bootstrap = Effect.fnUntraced(function*(database: MigrationDatabase
     catch: () => new ProvisionError({ message: "Cannot prepare bootstrap output" }),
   }), path => Effect.promise(() => rm(path, { recursive: true, force: true })));
 
+  const saved = yield* Effect.tryPromise({
+    try: signal => previous(options, signal),
+    catch: e => e instanceof ProvisionError ? e : new ProvisionError({ message: "Cannot read bootstrap output" }),
+  });
+  const projects = yield* Effect.try({
+    try: () => profiles(options.projects), catch: () => new ProvisionError({ message: "Expected unique slug:profile entries" }),
+  });
+  const password = options.password ?? saved.PLANE_BACKEND_PASSWORD ?? secret();
+  const raw = options.encryptionKey ?? saved.ENCRYPTION_KEY ?? secret();
+  if (saved.ENCRYPTION_KEY && raw !== saved.ENCRYPTION_KEY) {
+    return yield* new ProvisionError({ message: "ENCRYPTION_KEY differs from bootstrap file" });
+  }
+  const master = yield* encryptionKey(raw).pipe(Effect.mapError(() => new ProvisionError({ message: "Invalid ENCRYPTION_KEY" })));
+  const env: Record<string, string> = {
+    ...saved, ADMIN_TOKEN: saved.ADMIN_TOKEN ?? secret(), RUNNER_SECRET: saved.RUNNER_SECRET ?? secret(),
+    ENCRYPTION_KEY: raw, PLANE_BACKEND_PASSWORD: password,
+  };
+  const seeds: string[][] = [];
+  for (const [slug, profile] of projects) {
+    const prefix = "PROJECT_" + slug.toUpperCase().replaceAll("-", "_");
+    const fresh = newCredentials();
+    const key = env[prefix + "_API_KEY"] ??= fresh.apiKey;
+    const webhook = env[prefix + "_WEBHOOK_SECRET"] ??= fresh.webhookSecret;
+    const enc = yield* seal(master, slug, "webhook_secret", webhook).pipe(
+      Effect.mapError(() => new ProvisionError({ message: "Cannot protect webhook" })));
+    seeds.push([slug, profile, hash(key).toString("hex"), key.slice(0, 12), enc.toString("hex")]);
+  }
+
   return yield* migrate(database, { bootstrap: async (tx, signal) => {
-    const projects = profiles(options.projects);
-    const saved = await previous(options, signal);
-    const password = options.password ?? saved.PLANE_BACKEND_PASSWORD ?? secret();
+    if (JSON.stringify(await previous(options, signal)) !== JSON.stringify(saved)) fail("Bootstrap output changed");
     if (!/^[ -~]+$/.test(password)) fail("Expected a nonempty printable ASCII backend password");
-    const env: Record<string, string> = {
-      ...saved, ADMIN_TOKEN: saved.ADMIN_TOKEN ?? secret(), RUNNER_SECRET: saved.RUNNER_SECRET ?? secret(),
-      PLANE_BACKEND_PASSWORD: password,
-    };
-    const settings = { ...S.decodeUnknownSync(projectSettings)(JSON.parse(saved.PROJECT_SETTINGS ?? "{}")) };
     const roles = await tx.query(`SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication
       FROM pg_roles WHERE rolname='plane_backend'`);
     if (roles[0] && Object.values(roles[0]).some(Boolean)) fail("Refusing to reuse a privileged backend role");
@@ -113,18 +129,18 @@ export const bootstrap = Effect.fnUntraced(function*(database: MigrationDatabase
         OR (to_jsonb(m)->>'inherit_option')::boolean OR NOT (to_jsonb(m)->>'set_option')::boolean
       )`);
     if (unsafe.length) fail("Refusing unsafe backend role memberships");
-    for (const [slug, profile] of projects) {
-      const prefix = slug.toUpperCase().replaceAll("-", "_");
-      const key = env[prefix + "_API_KEY"] ??= "ap_proj_" + secret();
-      const webhookSecret = env[prefix + "_WEBHOOK_SECRET"] ??= "whsec_" + randomBytes(32).toString("base64");
-      settings[slug] = { ...(Object.hasOwn(settings, slug) ? settings[slug]! : { mcpUrls: [] }), webhookSecret };
-      const rows = await tx.query(`INSERT INTO projects(id, slug, name, default_profile, api_key_hash)
-        VALUES ($1,$1,$1,$2,decode($3, 'hex'))
-        ON CONFLICT (slug) DO UPDATE SET default_profile = excluded.default_profile
-        WHERE projects.api_key_hash = excluded.api_key_hash RETURNING id`, [slug, profile, hash(key).toString("hex")]);
+    if (!saved.ENCRYPTION_KEY && !options.encryptionKey &&
+        (await tx.query("SELECT 1 FROM projects WHERE webhook_secret_enc IS NOT NULL OR provider_keys_enc IS NOT NULL LIMIT 1")).length) {
+      fail("Existing encrypted projects require the original bootstrap file or ENCRYPTION_KEY");
+    }
+    for (const seed of seeds) {
+      const rows = await tx.query(`INSERT INTO projects(id, slug, name, default_profile, api_key_hash, api_key_prefix, webhook_secret_enc)
+        VALUES ($1,$1,$1,$2,decode($3, 'hex'),$4,decode($5,'hex'))
+        ON CONFLICT (slug) DO UPDATE SET default_profile = excluded.default_profile,
+          revision = projects.revision + 1, updated_at = now()
+        WHERE projects.api_key_hash = excluded.api_key_hash RETURNING id`, seed);
       if (!rows.length) fail("Existing project key differs. Use the original bootstrap file");
     }
-    env.PROJECT_SETTINGS = JSON.stringify(settings);
     // Publish before commit so a filesystem error rolls back all database changes.
     // If commit fails, --force retries with exactly the same saved credentials.
     const file = join(stage, "bootstrap.env");
@@ -140,7 +156,7 @@ if (import.meta.main) {
       out: { type: "string", default: join(homedir(), ".config/agent-plane/bootstrap.env") },
       projects: { type: "string", multiple: true }, force: { type: "boolean" },
     } });
-    return bootstrap(db, { ...values, password: process.env.PLANE_BACKEND_PASSWORD })
+    return bootstrap(db, { ...values, encryptionKey: process.env.ENCRYPTION_KEY, password: process.env.PLANE_BACKEND_PASSWORD })
       .pipe(Effect.map(() => ["Bootstrap complete. Credentials saved to the private output file."]));
   });
 }

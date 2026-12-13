@@ -9,7 +9,7 @@ test("0.177.3 MCP lifecycle, optional message fields and turn counters without r
     assert.deepEqual(t, { inputTokens: 17286, cachedInputTokens: 15872, cacheWriteInputTokens: 0, outputTokens: 71 });
     events.push({ type: "usage", usage: { ...t, costUsdNanos: 20500800 } });
   });
-  const call = { id: "item_1", type: "mcp_tool_call", server: "zaga", tool: "inspect_page",
+  const call = { id: "item_1", type: "mcp_tool_call", server: "beta", tool: "inspect_page",
     arguments: { pageNumber: 1 }, error: null };
   parse('{"type":"thread.started","thread_id":"a"}');
   parse('{"type":"turn.started"}');

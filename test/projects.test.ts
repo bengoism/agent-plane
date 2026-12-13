@@ -1,0 +1,212 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
+import { PGlite } from "@electric-sql/pglite";
+import { Effect, Layer } from "effect";
+import postgres from "postgres";
+import { emptyUsage } from "../src/contracts/usage.ts";
+import { StorageError } from "../src/errors.ts";
+import { Harness } from "../src/runner/harness.ts";
+import { createFetchHandler } from "../src/server/fetch.ts";
+import { NodeWebhooks } from "../src/server/webhooks.ts";
+import { encryptionKey, open, randomSecret, seal } from "../src/storage/crypto.ts";
+import { ControlPlaneStore, TraceBlobStore } from "../src/storage/index.ts";
+import { LocalBlobs, LocalStoreLayer } from "../src/storage/local-store.ts";
+import { PgStoreLayer, type Transaction } from "../src/storage/pg-store.ts";
+import { workerDestination } from "../src/worker/destination.ts";
+
+test("AES-256-GCM checks canonical keys, version, tag, project and field", async () => {
+  const raw = randomSecret();
+  for (const bad of ["", "a".repeat(63), raw.toString("hex") + "z", raw.toString("base64") + "\n", "z".repeat(64)]) {
+    assert(await Effect.runPromise(Effect.isFailure(encryptionKey(bad))));
+  }
+  await Effect.runPromise(Effect.gen(function*() {
+    const key = yield* encryptionKey(raw.toString("hex"));
+    const same = yield* encryptionKey(raw.toString("base64"));
+    const wrong = yield* encryptionKey(randomSecret().toString("base64"));
+    const value = crypto.randomUUID();
+    const enc = yield* seal(key, "alpha", "webhook_secret", value);
+    assert.equal(enc.length, value.length + 29);
+    assert.equal(enc[0], 1);
+    assert(!enc.includes(value));
+    assert(!enc.equals(yield* seal(key, "alpha", "webhook_secret", value)));
+    assert.equal(yield* open(same, "alpha", "webhook_secret", enc), value);
+    for (const check of [open(wrong, "alpha", "webhook_secret", enc), open(key, "beta", "webhook_secret", enc),
+      open(key, "alpha", "provider_keys", enc), open(key, "alpha", "webhook_secret", enc.subarray(0, -1))]) {
+      assert(yield* Effect.isFailure(check));
+    }
+    enc[0] = 2;
+    assert(yield* Effect.isFailure(open(key, "alpha", "webhook_secret", enc)));
+  }));
+});
+
+test("Worker refuses ambiguous webhook targets, private addresses and mixed DNS answers", async () => {
+  const resolve = (ips: string[]) => async () => Response.json({
+    Status: 0, Answer: ips.map(data => ({ type: data.includes(":") ? 28 : 1, data })),
+  });
+  const url = "https://hooks.example.com/notify";
+  const publicDns = resolve(["8.8.8.8", "2606:4700:4700::1111"]);
+  assert.equal((await Effect.runPromise(workerDestination(url, publicDns))).url.href, url);
+  for (const raw of ["http://hooks.example.com", "https://127.1", "https://localhost", "https://[::1]", "https://a.internal"]) {
+    assert(await Effect.runPromise(Effect.isFailure(workerDestination(raw, publicDns))));
+  }
+  for (const ip of ["10.0.0.1", "169.254.169.254", "::ffff:7f00:1", "2001:db8::1", "fd00::1"]) {
+    assert(await Effect.runPromise(Effect.isFailure(workerDestination(url, resolve(["8.8.8.8", ip])))));
+  }
+});
+
+const admin = crypto.randomUUID();
+const run = { harness: "codex", model: "gpt-6.3-astra", prompt: "go",
+  budget: { maxUsd: 4, softWarnUsd: 3, timeoutMs: 3000 } };
+
+async function exercise(t: TestContext, source?: Transaction | string) {
+  const dir = await mkdtemp(join(tmpdir(), "projects-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const key = await Effect.runPromise(encryptionKey(randomSecret().toString("hex")));
+  const platform: { codexApiKey?: string } = {};
+  const provider = crypto.randomUUID(), replacement = crypto.randomUUID(), fallback = crypto.randomUUID();
+  const used: string[] = [];
+  const adapter = Layer.succeed(Harness, {
+    kind: "codex",
+    run: (ctx, emit) => Effect.sync(() => {
+      const { runId } = ctx.config;
+      const text = ctx.apiKey!;
+      used.push(text);
+      ctx.trace?.({ [text]: text });
+      emit({ type: "text", runId, ts: "", seq: 1, text });
+      return { runId, usage: { ...emptyUsage(), costUsdNanos: 100000000 }, durationMs: 1, outcome: "completed" as const };
+    }),
+  });
+  const layer = source ? Layer.merge(PgStoreLayer(source), Layer.succeed(TraceBlobStore, new LocalBlobs(dir))) : LocalStoreLayer(dir);
+  const app = await createFetchHandler({ encryptionKey: key, adapters: { codex: adapter }, platform, adminToken: admin },
+    layer, NodeWebhooks, async file => file);
+  t.after(() => Effect.runPromise(app.dispose));
+  const call = (path: string, method = "GET", data?: unknown, token: string = admin) =>
+    app.fetch(new Request("https://test/v1/" + path, { method, body: JSON.stringify(data),
+      headers: { authorization: "Bearer " + token, "content-type": "application/json" } }));
+  const slug = "acme-" + crypto.randomUUID();
+  const path = "projects/" + slug;
+  const project = { slug, name: "Acme", defaultProfile: "light-mcp", monthlyBudgetUsd: 1.25,
+    mcpUrls: ["https://example.test/mcp"], providerKeys: { codexApiKey: provider, managedAgentId: "agent_1" } };
+  const create = (patch = {}) => call("projects", "POST", { ...project, ...patch });
+  const patch = (data: unknown) => call(path, "PATCH", data);
+  const verify = (data: unknown) => {
+    const raw = JSON.stringify(data);
+    for (const value of [provider, replacement, fallback, "agent_1", "apiKeyHash", "providerKeysEnc", "webhookSecretEnc"]) {
+      assert(!raw.includes(value));
+    }
+  };
+  assert.equal((await call("projects", "GET", undefined, "wrong")).status, 401);
+  assert.equal((await call(path)).status, 404);
+  for (const invalid of [{ slug: "a" }, { slug: "bad_slug" }, { slug: "a".repeat(50) }, { name: " " },
+    { mcpUrls: ["http://public.example"] }, { webhookUrl: "https://127.1" }, { webhookUrl: "https://user@acme.test" },
+    { monthlyBudgetUsd: 0 }, { monthlyBudgetUsd: 1e-10 }, { providerKeys: { unexpected: provider } }, { extra: true }]) {
+    const response = await create(invalid);
+    assert.equal(response.status, 400);
+    verify(await response.json());
+  }
+  const created = await create();
+  assert.equal(created.status, 201);
+  assert.equal(created.headers.get("cache-control"), "no-store");
+  const { project: first, apiKey, webhookSecret } = await created.json();
+  assert.match(apiKey, /^ap_live_[a-f0-9]{64}$/);
+  assert.match(webhookSecret, /^whsec_/);
+  assert.equal(first.apiKeyPrefix, apiKey.slice(0, 12));
+  assert.equal(first.hasWebhookSecret, true);
+  assert.equal(first.providers.codexByok, true);
+  assert.equal((await create()).status, 409);
+  assert.equal((await call(path, "GET", undefined, apiKey)).status, 401);
+  const list = await (await call("projects")).json();
+  verify(list);
+  assert(!JSON.stringify(list).includes(apiKey) && !JSON.stringify(list).includes(webhookSecret));
+  assert.deepEqual(await (await call(path)).json(), first);
+  const stored = () => Effect.runPromise(ControlPlaneStore.use(store =>
+    store.projects({ slug }).pipe(Effect.map(rows => rows[0]!))).pipe(Effect.provide(layer)));
+  const before = await stored();
+  assert(before.providerKeysEnc && !before.providerKeysEnc.includes(provider));
+  assert.equal(await Effect.runPromise(open(key, before.id, "webhook_secret", before.webhookSecretEnc!)), webhookSecret);
+  const result = await call("runs", "POST", { ...run, metadata: { message: provider } }, apiKey);
+  assert.equal(result.status, 202);
+  const runPath = "runs/" + (await result.json()).runId;
+  await app.idle();
+  assert(used[0] === provider);
+  const read = async (suffix = "") => call(runPath + suffix, "GET", undefined, apiKey);
+  const info = await (await read()).json();
+  assert.equal(info.maxUsdNanos, 1250000000);
+  assert.equal(info.status, "completed");
+  verify([info, await (await read("/events")).text(), gunzipSync(await (await read("/trace")).arrayBuffer()).toString()]);
+  if (!source) assert(!(await readFile(join(dir, "plane.sqlite"))).includes(provider));
+  platform.codexApiKey = fallback;
+  const follow = () => call(runPath + "/messages", "POST", { text: "again" }, apiKey);
+  const start = () => call("runs", "POST", run, apiKey);
+  const updated = await (await patch({ name: "New name", status: "suspended",
+    providerKeys: { managedEnvironmentId: "env_1", codexApiKey: replacement } })).json();
+  verify(updated);
+  assert.equal(updated.monthSpendUsd, 0.1);
+  assert.equal(updated.providers.anthropicManaged, true);
+  assert.equal(updated.name, "New name");
+  assert.equal((await start()).status, 403);
+  assert.equal((await follow()).status, 403);
+  assert.equal((await patch({ status: "active", monthlyBudgetUsd: 0.1 })).status, 200);
+  assert.equal((await start()).status, 402);
+  assert.equal((await follow()).status, 402);
+  assert.equal((await patch({ monthlyBudgetUsd: null })).status, 200);
+  assert.equal((await follow()).status, 202);
+  await app.idle();
+  assert(used[1] === replacement);
+  const cleared = await (await patch({ providerKeys: { codexApiKey: null, managedAgentId: null }, mcpUrls: [], webhookUrl: null })).json();
+  assert.equal(cleared.providers.codexByok, false);
+  assert.equal(cleared.providers.anthropicManaged, false);
+  assert.equal((await start()).status, 202);
+  await app.idle();
+  assert(used[2] === fallback);
+  delete platform.codexApiKey;
+  assert.equal((await start()).status, 422);
+  const rotated = await call(path + "/rotate-key", "POST");
+  assert.equal(rotated.headers.get("cache-control"), "no-store");
+  const next = await rotated.json();
+  assert.equal(next.apiKeyPrefix, next.apiKey.slice(0, 12));
+  assert.equal((await read()).status, 401);
+  assert.equal((await call(runPath, "GET", undefined, next.apiKey)).status, 200);
+  const hook = await call(path + "/rotate-webhook-secret", "POST");
+  assert.equal(hook.headers.get("cache-control"), "no-store");
+  const fresh = await hook.json();
+  assert(fresh.webhookSecret !== webhookSecret);
+  const after = await stored();
+  assert.equal(await Effect.runPromise(open(key, after.id, "webhook_secret", after.webhookSecretEnc!)), fresh.webhookSecret);
+  assert.equal(await Effect.runPromise(ControlPlaneStore.use(store => store.saveProject(before)).pipe(Effect.provide(layer))), false);
+  return after;
+}
+
+test("SQLite provisioning, live credentials, BYOK, suspension and UTC budget", async t => { await exercise(t); });
+
+test("PGlite provisioning under non-owner RLS", async t => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  for (const name of (await readdir("migrations")).filter(n => n.endsWith(".sql")).sort()) {
+    await db.exec(await readFile(join("migrations", name), "utf8"));
+  }
+  await db.exec("CREATE ROLE backend NOINHERIT; GRANT agent_plane_admin, agent_plane_tenant TO backend; SET SESSION AUTHORIZATION backend");
+  const tx: Transaction = work => Effect.tryPromise({
+    try: () => db.transaction(tx => work(async (sql, params) => (await tx.query<Record<string, unknown>>(sql, params)).rows)),
+    catch: () => new StorageError(),
+  });
+  await exercise(t, tx);
+});
+
+// Point only at a disposable, freshly bootstrapped local database.
+const url = process.env.AGENT_PLANE_TEST_BACKEND_URL;
+if (url) test("PostgreSQL backend provisioning and tenant isolation", async t => {
+  assert.equal(new URL(url).hostname, "127.0.0.1");
+  const project = await exercise(t, url);
+  const sql = postgres(url, { max: 1 });
+  t.after(() => sql.end());
+  await sql.unsafe("SET ROLE agent_plane_tenant");
+  await sql`SELECT set_config('app.project_id',${project.id},false)`;
+  assert.deepEqual((await sql`SELECT slug FROM projects`).map(row => row.slug), [project.slug]);
+  await assert.rejects(sql`UPDATE projects SET name='forbidden'`, /permission denied/);
+  await assert.rejects(sql`INSERT INTO projects DEFAULT VALUES`, /permission denied/);
+});

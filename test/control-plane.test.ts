@@ -16,7 +16,8 @@ import { emptyUsage } from "../src/runner/meter.ts";
 import { AnthropicManagedHarnessAdapter } from "../src/runner/anthropic-managed-adapter.ts";
 import { recover } from "../src/server/control-plane.ts";
 import { createControlServer } from "../src/server/http.ts";
-import { hash, type Project } from "../src/server/config.ts";
+import { encryptionKey, randomSecret, seal } from "../src/storage/crypto.ts";
+import { hash, type Options } from "../src/server/config.ts";
 import { LocalStore, LocalBlobs } from "../src/storage/local-store.ts";
 
 const spec = {
@@ -26,7 +27,7 @@ const spec = {
 const managed = { ...spec, harness: "anthropic-managed", model: "claude-opus-5-5" };
 const usage = { ...emptyUsage(), inputTokens: 62500, costUsdNanos: 500000000 };
 const secrets = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
-const unsafe = ["bengt_run_synthetic", "zaga_run_synthetic", "sk-fake", "A".repeat(300), ...secrets,
+const unsafe = ["alpha_run_synthetic", "beta_run_synthetic", "sk-fake", "A".repeat(300), ...secrets,
   "Bearer opaque", "Authorization: Basic private", "x-api-key=hidden-value"].join("\n");
 
 const execute = Effect.fnUntraced(function*(ctx: RunContext, emit: Emit) {
@@ -48,16 +49,23 @@ async function setup(t: TestContext, local = false, run: HarnessAdapter["run"] =
   const directory = await mkdtemp(join(tmpdir(), "plane-test-"));
   const store = new LocalStore(directory);
   const blobs = new LocalBlobs(directory);
-  const bengt = secrets[0]!, zaga = randomUUID(), admin = secrets[1]!;
+  const alpha = secrets[0]!, beta = randomUUID(), admin = secrets[1]!;
   const managedAdapter: HarnessAdapter = { kind: "anthropic-managed", run };
-  const projects = [bengt, zaga].map((key, i): Project => ({
-    slug: i ? "zaga" : "bengt", defaultProfile: i ? "light-mcp" : "studio-heavy",
-    apiKeyHash: hash(key), webhookSecret: secrets[2], mcpUrls: ["https://example.test/mcp"],
-    adapters: { codex: Layer.succeed(Harness, { kind: "codex", run }),
-      "anthropic-managed": Layer.succeed(Harness, managedAdapter) },
-  }));
-  const app = await createControlServer({ projects, allowLocalWebhooks: local,
-    adminToken: local ? undefined : admin, localInspector: local },
+  const key = await Effect.runPromise(encryptionKey(randomSecret().toString("hex")));
+  for (const [slug, apiKey] of [["alpha", alpha], ["beta", beta]] as const) {
+    await Effect.runPromise(store.saveProject({
+      id: slug, slug, name: slug, defaultProfile: slug === "alpha" ? "studio-heavy" : "light-mcp", status: "active",
+      apiKeyHash: hash(apiKey), apiKeyPrefix: "", mcpUrls: ["https://example.test/mcp"], webhookUrl: null,
+      webhookSecretEnc: await Effect.runPromise(seal(key, slug, "webhook_secret", secrets[2]!)),
+      monthlyBudgetNanos: null, monthSpendNanos: 0, providerKeysEnc: null, revision: 0, createdAt: "", updatedAt: "",
+      providers: { codexByok: false, anthropicByok: false, anthropicManaged: false },
+    }));
+  }
+  const options: Options = { encryptionKey: key, allowLocalWebhooks: local,
+    platform: { codexApiKey: randomUUID(), anthropicApiKey: randomUUID() },
+    adapters: { codex: Layer.succeed(Harness, { kind: "codex", run }) }, managed: Layer.succeed(Harness, managedAdapter),
+    adminToken: local ? undefined : admin, localInspector: local };
+  const app = await createControlServer(options,
     Layer.merge(Layer.succeed(ControlPlaneStore, store), Layer.succeed(TraceBlobStore, blobs)));
   app.server.listen(0, "127.0.0.1");
   await once(app.server, "listening");
@@ -69,61 +77,61 @@ async function setup(t: TestContext, local = false, run: HarnessAdapter["run"] =
     store.close();
     await rm(directory, { recursive: true, force: true });
   });
-  const call = (path: string, key: string = bengt, data?: unknown, headers = {}) => fetch(base + path, {
+  const call = (path: string, key: string = alpha, data?: unknown, headers = {}) => fetch(base + path, {
     method: data === undefined ? "GET" : "POST", body: JSON.stringify(data),
     headers: { ...(key ? { authorization: "Bearer " + key } : {}), "content-type": "application/json", ...headers },
     signal: AbortSignal.timeout(6000),
   });
-  async function start(input: unknown = spec, key: string = bengt) {
+  async function start(input: unknown = spec, key: string = alpha) {
     const response = await call("/v1/runs", key, input);
     assert.equal(response.status, 202);
     const { runId } = await response.json() as { runId: string };
     return "/v1/runs/" + runId;
   }
-  async function events(path: string, after = 0, key: string = bengt) {
+  async function events(path: string, after = 0, key: string = alpha) {
     const result = await call(path + "/events", key, undefined, { "Last-Event-ID": String(after) });
     assert.equal(result.status, 200);
     return (await result.text()).split("\n").filter(l => l.startsWith("data: "))
       .map(line => JSON.parse(line.slice(6)) as NormalizedRunEvent);
   }
-  return { base, call, start, events, store, blobs, projects, directory, bengt, zaga, admin, managedAdapter, app };
+  return { base, call, start, events, store, blobs, options, directory, alpha, beta, admin, managedAdapter, app };
 }
 
 test("project auth covers every run path, filters and eval groups, separate admin identity", async t => {
-  const { call, start, events, admin, bengt, zaga } = await setup(t);
+  const { call, start, events, admin, alpha, beta } = await setup(t);
   assert.equal((await call("/healthz", "")).status, 200);
   const path = await start({ ...spec, prompt: "wait" });
   for (const key of ["", "invalid", admin]) assert.equal((await call("/v1/runs", key)).status, 401);
-  for (const suffix of ["", "/events", "/trace"]) assert.equal((await call(path + suffix, zaga)).status, 404);
-  for (const action of ["cancel", "messages"]) assert.equal((await call(path + "/" + action, zaga, {})).status, 404);
+  for (const suffix of ["", "/events", "/trace"]) assert.equal((await call(path + suffix, beta)).status, 404);
+  for (const action of ["cancel", "messages"]) assert.equal((await call(path + "/" + action, beta, {})).status, 404);
   for (const route of ["/ui", "/ui/app.js", "/v1/admin/runs", "/v1/admin/evals/pair"]) {
-    assert.equal((await call(route, bengt)).status, 401);
+    assert.equal((await call(route, alpha)).status, 401);
     assert.equal((await call(route, admin)).status, 200);
   }
-  assert.equal((await call("/v1/runs?project=bengt", zaga)).status, 400);
-  assert.deepEqual(await (await call("/v1/evals/pair", zaga)).json(), { evalGroupId: "pair", runs: [] });
-  assert.equal((await call(path + "/cancel", bengt, {})).status, 202);
+  assert.equal((await call("/v1/runs?project=alpha", beta)).status, 400);
+  assert.deepEqual(await (await call("/v1/evals/pair", beta)).json(), { evalGroupId: "pair", runs: [] });
+  assert.equal((await call(path + "/cancel", alpha, {})).status, 202);
   const last = (await events(path)).at(-1);
   assert(last?.type === "run.completed" && last.outcome === "cancelled");
-  assert.equal((await call(path + "/cancel", bengt, {})).status, 409);
+  assert.equal((await call(path + "/cancel", alpha, {})).status, 409);
 });
 
 test("strict bodies, filter validation, literal and mapped localhost rejection", async t => {
-  const { call, bengt } = await setup(t);
+  const { call, alpha } = await setup(t);
   for (const patch of [
     { model: managed.model }, { harness: "claude-sdk" }, { profile: "other" }, { prompt: " " },
-    { runId: "provided" }, { project: "zaga" }, { evalGroupId: "../" }, { budget: { ...spec.budget, maxUsd: 0.1 } },
+    { runId: "provided" }, { project: "beta" }, { evalGroupId: "../" }, { budget: { ...spec.budget, maxUsd: 0.1 } },
     { webhookUrl: "https://127.1" }, { webhookUrl: "https://[::ffff:7f00:1]/" },
     { mcpServers: [{ name: "tool", url: "http://127.0.0.1:8787", bearerToken: randomUUID() }] },
     { budget: { ...spec.budget, maxUsd: 0.5000000001 } },
-  ]) assert.equal((await call("/v1/runs", bengt, { ...spec, ...patch })).status, 400);
+  ]) assert.equal((await call("/v1/runs", alpha, { ...spec, ...patch })).status, 400);
   for (const query of ["limit=0", "limit=-1", "harness=unknown", "status=done", "other=x"]) {
     assert.equal((await call("/v1/runs?" + query)).status, 400);
   }
 });
 
 test("live SSE replay resumes without gaps, duplicate events or waiting for terminal runs", async t => {
-  const { call, start, events, bengt } = await setup(t);
+  const { call, start, events, alpha } = await setup(t);
   const path = await start({ ...spec, prompt: "wait" });
   const stream = await call(path + "/events");
   assert.match(stream.headers.get("content-type")!, /event-stream/);
@@ -132,8 +140,8 @@ test("live SSE replay resumes without gaps, duplicate events or waiting for term
   assert.match(new TextDecoder().decode(first.value), /^id: 1\ndata: .*run.started/);
   await reader.cancel();
   const live = events(path, 1);
-  assert.equal((await call(path + "/messages", bengt, { text: "no" })).status, 409);
-  await call(path + "/cancel", bengt, {});
+  assert.equal((await call(path + "/messages", alpha, { text: "no" })).status, 409);
+  await call(path + "/cancel", alpha, {});
   const tail = await live;
   const all = await events(path);
   assert.deepEqual(tail, all.slice(1));
@@ -141,15 +149,15 @@ test("live SSE replay resumes without gaps, duplicate events or waiting for term
   assert.equal(all.at(-1)?.type, "run.completed");
   assert.deepEqual(await events(path, all.length), []);
   for (const cursor of ["bad", "-1", "999"]) {
-    assert.equal((await call(path + "/events", bengt, undefined, { "last-event-id": cursor })).status, 400);
+    assert.equal((await call(path + "/events", alpha, undefined, { "last-event-id": cursor })).status, 400);
   }
 });
 
 test("multi-turn reuses context, aggregates time, trace and exact cost, stops at equality", async t => {
-  const { call, start, events, bengt, directory } = await setup(t);
+  const { call, start, events, alpha, directory } = await setup(t);
   const path = await start();
   const first = await events(path);
-  assert.equal((await call(path + "/messages", bengt, { text: "again" })).status, 202);
+  assert.equal((await call(path + "/messages", alpha, { text: "again" })).status, 202);
   const all = await events(path);
   assert.deepEqual(all.slice(0, first.length), first);
   assert.equal(all.filter(e => e.type === "budget.warning").length, 1);
@@ -159,7 +167,7 @@ test("multi-turn reuses context, aggregates time, trace and exact cost, stops at
   assert.equal(result.status, "budget_exceeded");
   assert.match(result.finalText, /hello[\s\S]*again/);
   assert.equal(result.toolCalls, 2);
-  assert.equal((await call(path + "/messages", bengt, { text: "again" })).status, 409);
+  assert.equal((await call(path + "/messages", alpha, { text: "again" })).status, 409);
   const trace = gunzipSync(await (await call(path + "/trace")).arrayBuffer()).toString();
   assert.equal(trace.trim().split("\n").length, 2);
   const persisted = new LocalStore(directory);
@@ -180,30 +188,30 @@ test("credentials, images and nested secrets stay out of SQLite, events, traces 
   assert.match(trace, /raw.test/);
   const data = JSON.stringify([trace, all, errors, await Effect.runPromise(store.list({}))]);
   assert.match(data, /redacted/);
-  for (const value of [...secrets, "bengt_run_", "zaga_run_", "sk-fake", "AAAA", "opaque", "private", "unlisted", "hidden-value"]) {
+  for (const value of [...secrets, "alpha_run_", "beta_run_", "sk-fake", "AAAA", "opaque", "private", "unlisted", "hidden-value"]) {
     assert(!data.includes(value), value);
   }
 });
 
 test("admin index, project filters and eval comparison include both harnesses", async t => {
-  const { call, start, events, admin, zaga } = await setup(t);
+  const { call, start, events, admin, beta } = await setup(t);
   await events(await start());
   await events(await start(managed));
-  await events(await start(spec, zaga), 0, zaga);
+  await events(await start(spec, beta), 0, beta);
   const { runs } = await (await call("/v1/evals/pair")).json();
   assert.deepEqual(runs.map((r: { harness: string }) => r.harness), ["anthropic-managed", "codex"]);
   assert.equal(runs[0].toolCalls, 1);
   assert.equal(runs[0].finalText, "Result for hello");
   assert.equal(runs[1].costUsd, "0.500000000");
   assert.equal((await (await call("/v1/admin/runs", admin)).json()).runs.length, 3);
-  assert.equal((await (await call("/v1/admin/runs?project=zaga", admin)).json()).runs.length, 1);
+  assert.equal((await (await call("/v1/admin/runs?project=beta", admin)).json()).runs.length, 1);
   const filtered = await call("/v1/runs?status=completed&harness=codex&evalGroupId=pair&limit=1");
   assert.equal((await filtered.json()).runs[0].harness, "codex");
 });
 
 test("loopback inspector rejects foreign origins, project credentials and cross-site POST", async t => {
-  const { call, bengt } = await setup(t, true);
-  assert.equal((await call("/ui", bengt)).status, 401);
+  const { call, alpha } = await setup(t, true);
+  assert.equal((await call("/ui", alpha)).status, 401);
   assert.equal((await call("/ui", "", undefined, { origin: "https://example.test" })).status, 403);
   assert.equal((await call("/v1/admin/runs/test/cancel", "", {})).status, 403);
   const page = await call("/ui", "");
@@ -252,13 +260,13 @@ test("a failed terminal write recovers from the durable sequence and ends SSE", 
 });
 
 test("cancel during trace commit is rejected once the runner has finished", async t => {
-  const { start, blobs, call, bengt, events } = await setup(t);
+  const { start, blobs, call, alpha, events } = await setup(t);
   const block = Promise.withResolvers<void>();
   const started = Promise.withResolvers<void>();
   blobs.put = () => Effect.promise(async () => { started.resolve(); await block.promise; });
   const path = await start();
   await started.promise;
-  try { assert.equal((await call(path + "/cancel", bengt, {})).status, 409); }
+  try { assert.equal((await call(path + "/cancel", alpha, {})).status, 409); }
   finally { block.resolve(); }
   assert.equal((await events(path)).at(-1)?.type, "run.completed");
 });
@@ -279,7 +287,7 @@ test("managed sessions persist private cleanup handles and recover across a proc
   f.managedAdapter.closeSession = (...args) => Effect.sync(() => { calls.push(args); });
   try {
     assert.equal((await Effect.runPromise(reopened.handles())).length, 1);
-    await Effect.runPromise(recover(f.projects).pipe(Effect.provideService(ControlPlaneStore, reopened)));
+    await Effect.runPromise(recover(f.options).pipe(Effect.provideService(ControlPlaneStore, reopened)));
     assert.deepEqual(calls, [["sesn_test", "vlt_test", true]]);
     assert.deepEqual(await Effect.runPromise(reopened.handles()), []);
   } finally { reopened.close(); }
@@ -300,12 +308,12 @@ test("failed provisioning revokes the stored vault before publishing a failed ru
 });
 
 test("HTTP → managed session → follow-up → interrupt keeps one session, one meter and no vault", async t => {
-  const { call, start, events, bengt, projects, store } = await setup(t);
+  const { call, start, events, alpha, options, store } = await setup(t);
   const started = Promise.withResolvers<void>();
   const calls: string[] = [];
   let turn = 0;
   const snapshot = { input_tokens: 100, output_tokens: 10 };
-  projects[0]!.adapters["anthropic-managed"] = AnthropicManagedHarnessAdapter.layer({
+  options.managed = AnthropicManagedHarnessAdapter.layer({
     apiKey: randomUUID(), agentId: "agent_test", environmentId: "env_test", pollMs: 5,
     fetch: async (target, init) => {
       const { pathname } = new URL(String(target));
@@ -336,14 +344,14 @@ test("HTTP → managed session → follow-up → interrupt keeps one session, on
     },
   });
   const path = await start({ ...managed, mcpServers: [
-    { name: "bengt", url: "https://example.test/mcp", bearerToken: randomUUID() },
+    { name: "alpha", url: "https://example.test/mcp", bearerToken: randomUUID() },
   ] });
   const first = await events(path);
   assert.equal(first.filter(e => e.type === "text").length, 1);
-  assert.equal((await call(path + "/messages", bengt, { text: "second" })).status, 202);
+  assert.equal((await call(path + "/messages", alpha, { text: "second" })).status, 202);
   await started.promise;
   await t.waitFor(async () => assert.equal((await (await call(path)).json()).usage.outputTokens, 20));
-  assert.equal((await call(path + "/cancel", bengt, {})).status, 202);
+  assert.equal((await call(path + "/cancel", alpha, {})).status, 202);
   const next = await events(path, first.length);
   assert(!next.some(e => e.type === "text"));
   const summary = next.at(-1);
@@ -401,8 +409,8 @@ test("control plane enforces the deadline on a plug-in and awaits its scoped rel
 });
 
 test("HTTP hides schema inputs, storage failures and unexpected defects", async t => {
-  const { call, bengt, store } = await setup(t);
-  const invalid = await call("/v1/runs", bengt, { ...spec, budget: { ...spec.budget, extra: unsafe } });
+  const { call, alpha, store } = await setup(t);
+  const invalid = await call("/v1/runs", alpha, { ...spec, budget: { ...spec.budget, extra: unsafe } });
   assert.equal(invalid.status, 400);
   assert.deepEqual(await invalid.json(), { error: "Invalid request" });
   for (const failure of [Effect.fail(new StorageError()), Effect.die(new Error(unsafe))]) {
@@ -414,18 +422,33 @@ test("HTTP hides schema inputs, storage failures and unexpected defects", async 
 });
 
 test("HTTP preserves request size, content type, signing and availability errors", async t => {
-  const { call, bengt, projects } = await setup(t);
-  const post = (body: unknown, headers = {}) => call("/v1/runs", bengt, body, headers);
+  const { call, alpha, options, store } = await setup(t, true);
+  const post = (body: unknown, headers = {}) => call("/v1/runs", alpha, body, headers);
   const check = async (response: Response, status: number, error: string) => {
     assert.equal(response.status, status);
     assert.deepEqual(await response.json(), { error });
   };
   await check(await post(spec, { "content-type": "text/plain" }), 415, "Expected JSON");
   await check(await post({ ...spec, prompt: "x".repeat(512_000) }), 413, "Request too large");
-  const hook = { ...spec, webhookUrl: "https://127.0.0.1" };
+  const hook = { ...spec, webhookUrl: "https://10.0.0.1" };
   await check(await post(hook), 400, "Invalid webhook destination");
-  delete projects[0]!.webhookSecret;
+  const [project] = await Effect.runPromise(store.projects());
+  await Effect.runPromise(store.saveProject({ ...project!, webhookSecretEnc: null }));
   await check(await post(hook), 400, "Webhook signing unavailable");
-  delete projects[0]!.adapters.codex;
-  await check(await post(spec), 503, "Harness unavailable");
+  delete options.platform!.codexApiKey;
+  await check(await post(spec), 422, "Missing provider credentials for this harness");
+});
+
+test("simultaneous launches cannot both consume the last monthly allocation", async t => {
+  const { call, admin, alpha, base } = await setup(t);
+  const response = await fetch(new URL("/v1/projects/alpha", base), {
+    method: "PATCH", headers: { authorization: "Bearer " + admin, "content-type": "application/json" },
+    body: JSON.stringify({ monthlyBudgetUsd: 1 }),
+  });
+  assert.equal(response.status, 200);
+  const submit = () => call("/v1/runs", alpha, { ...spec, prompt: "wait" });
+  const results = await Promise.all([submit(), submit()]);
+  assert.deepEqual(results.map(r => r.status).sort(), [202, 402]);
+  const { runId } = await results.find(r => r.status === 202)!.json();
+  assert.equal((await call("/v1/runs/" + runId + "/cancel", alpha, {})).status, 202);
 });

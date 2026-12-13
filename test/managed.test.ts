@@ -12,7 +12,7 @@ const token = randomUUID();
 const config: RunConfig = {
   runId: "demo", harness: "anthropic-managed", model: "claude-opus-5-5", containerProfile: "studio-heavy",
   prompt: "hello", budget: { maxUsd: 1, softWarnUsd: 0.0001, timeoutMs: 2000 },
-  mcpServers: [{ name: "bengt", url: "https://example.test/mcp", bearerToken: token }],
+  mcpServers: [{ name: "alpha", url: "https://example.test/mcp", bearerToken: token }],
 };
 const usage = { input_tokens: 10, output_tokens: 3, cache_read_input_tokens: 4,
   cache_creation: { ephemeral_5m_input_tokens: 6, ephemeral_1h_input_tokens: 1 } };
@@ -53,7 +53,7 @@ test("Managed Agents vault, session cap, pagination, nullable tool events, cache
     { ...idle, id: "old" }, message, { id: "s", type: "session.status_running" },
     { id: "r", type: "session.status_rescheduled" }, { id: "a", type: "agent.thinking" },
     { id: "t", type: "agent.mcp_tool_use", session_thread_id: null, input: { token }, name: "inspect",
-      processed_at: "2026-01-01T10:00:00Z", mcp_server_name: "bengt" },
+      processed_at: "2026-01-01T10:00:00Z", mcp_server_name: "alpha" },
   ];
   const second = [
     first.at(-1), { id: "tr", type: "agent.mcp_tool_result", mcp_tool_use_id: "t", is_error: null,

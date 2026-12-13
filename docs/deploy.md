@@ -3,26 +3,34 @@
 Use Bash, Node 22.18+ or 24, authenticated `gh`, and a Cloudflare account with Containers enabled.
 Run from the repo root. Keep shell tracing off and store credentials outside the checkout.
 
-### 1. Bootstrap an empty, dedicated Supabase project
+### 1. Bootstrap an empty, dedicated PostgreSQL database
 
-In **Connect**, copy the session pooler URL (port 5432, IPv4 for GitHub runners) with the
-URL-encoded owner password and TLS (`?sslmode=verify-full`). Keep the same owner for migrations.
-Disable the Data API for this private database.
+Use an owner connection with TLS and privileges to create and grant roles.
+Keep this migration login separate from the runtime login.
 
 ```bash
 npm ci
-read -rsp 'Supabase migrator URL: ' DATABASE_MIGRATOR_URL; echo
+read -rsp 'PostgreSQL migrator URL: ' DATABASE_MIGRATOR_URL; echo
 export DATABASE_MIGRATOR_URL
-npm run db:bootstrap -- --out ~/.config/agent-plane/bootstrap.env
+file=~/.config/agent-plane/bootstrap.env
+npm run db:bootstrap -- --out "$file"
 npm run db:status
 export -n DATABASE_MIGRATOR_URL
-file=~/.config/agent-plane/bootstrap.env
 ```
 
-Back up the 0600 file securely. Defaults are `bengt` (studio-heavy) and `zaga` (light-mcp).
-To add a project, run `npm run db:bootstrap -- --force --projects example:light-mcp`
-with the same file. This preserves existing keys. An explicit `PLANE_BACKEND_PASSWORD`
-(printable ASCII) overrides the saved password. Update Hyperdrive if it changes.
+Bootstrap runs migrations, creates the restricted `plane_backend` login and
+saves credentials in a private 0600 file. Back it up outside the repository.
+It generates `ENCRYPTION_KEY` unless supplied as 64 hex characters or 32 bytes
+in standard padded base64. Keep the same key across deployments and restores.
+Replacing it requires re-encrypting every project secret first.
+
+The default database has no projects. To seed projects during bootstrap,
+append `--projects alpha:studio-heavy,beta:light-mcp`. The output file then
+includes credentials such as `PROJECT_ALPHA_API_KEY` and
+`PROJECT_ALPHA_WEBHOOK_SECRET`. Use `--force` with the original file to
+retry. Subsequent UI rotations supersede those saved project credentials.
+An explicit `PLANE_BACKEND_PASSWORD` (printable ASCII) overrides the saved
+password. Update Hyperdrive if it changes.
 
 ### 2. Create private storage and an uncached connection
 
@@ -32,28 +40,21 @@ read -rp 'Private bucket name: ' TRACES_BUCKET_NAME
 npx wrangler r2 bucket create "$TRACES_BUCKET_NAME" --no-update-config
 ```
 
-Set a retention policy. In **Cloudflare → Hyperdrive → Create**, use the
-[direct Supabase host](https://developers.cloudflare.com/hyperdrive/examples/connect-to-postgres/postgres-database-providers/supabase/)
-with TLS, `postgresql://plane_backend:<encoded PLANE_BACKEND_PASSWORD>@db.<ref>.supabase.co:5432/postgres`.
-Disable caching and copy the Hyperdrive ID. Keep the owner URL out of Cloudflare.
+Set a retention policy. In **Cloudflare → Hyperdrive → Create**, connect to
+the database host over TLS as `plane_backend` using the saved password.
+Disable caching so credential rotations and suspensions take effect immediately.
+Copy the Hyperdrive ID. Keep the owner URL out of Cloudflare.
 
-### 3. Pin destinations and upload Worker secrets
+### 3. Upload Worker secrets
 
-In the private file, set `PROJECT_SETTINGS` → `bengt.mcpUrls` to `["https://<bengt-host>/mcp"]`.
-Keep the generated webhook secrets. Add `agentId` and `environmentId` for Managed Agents if needed.
-In Supabase SQL Editor pin the actual Bengt HTTPS endpoint before enabling delivery.
-
-```sql
-UPDATE projects SET webhook_url='https://<bengt-host>/api/webhooks/agent-plane' WHERE slug='bengt';
-```
-
-Upload only these five secrets. Accept creation of the draft Worker on first use.
+Upload only the three platform secrets below. Accept creation of the draft
+Worker on first use. Supply the two optional provider defaults with
+`npx wrangler secret put CODEX_API_KEY` and `npx wrangler secret put ANTHROPIC_API_KEY`
+only if projects should be able to run on platform credentials.
 
 ```bash
-node -e 'const {ADMIN_TOKEN,RUNNER_SECRET,PROJECT_SETTINGS}=require("node:util").parseEnv(require("node:fs").readFileSync(0,"utf8"));
-  process.stdout.write(JSON.stringify({ADMIN_TOKEN,RUNNER_SECRET,PROJECT_SETTINGS}))' < "$file" | npx wrangler secret bulk
-npx wrangler secret put CODEX_API_KEY
-npx wrangler secret put ANTHROPIC_API_KEY
+node -e 'const {ADMIN_TOKEN,RUNNER_SECRET,ENCRYPTION_KEY}=require("node:util").parseEnv(require("node:fs").readFileSync(0,"utf8"));
+  process.stdout.write(JSON.stringify({ADMIN_TOKEN,RUNNER_SECRET,ENCRYPTION_KEY}))' < "$file" | npx wrangler secret bulk
 ```
 
 ### 4. Enable releases and check the next push to main
@@ -80,16 +81,23 @@ node --input-type=module - "$url" "$file" <<'JS'
 import { parseEnv } from "node:util"
 import { readFileSync } from "node:fs"
 const env = parseEnv(readFileSync(process.argv[3], "utf8"))
-for (const [path, key] of [["/ui", env.ADMIN_TOKEN], ["/v1/runs", env.BENGT_API_KEY]]) {
-  const res = await fetch(process.argv[2] + path, {headers: {authorization: "Bearer " + key}, redirect: "error"})
+for (const path of ["/ui", "/v1/projects"]) {
+  const res = await fetch(process.argv[2] + path, {headers: {authorization: "Bearer " + env.ADMIN_TOKEN}, redirect: "error"})
   console.log(path, res.status)
   if (res.status !== 200) process.exitCode = 1
 }
 JS
 ```
 
-### 5. Connect lobba-ai/bengt
+### 5. Provision projects
 
-Set `AGENT_PLANE_URL` and `AGENT_PLANE_INSPECTOR_URL` to the Worker HTTPS origin without `/ui`.
-Set `AGENT_PLANE_API_KEY` from `BENGT_API_KEY` and `AGENT_PLANE_WEBHOOK_SECRET` from
-`BENGT_WEBHOOK_SECRET` in Bengt's secret store. Redeploy Bengt. Keep the admin token private.
+Sign in at `/ui` as `admin` with `ADMIN_TOKEN`. Use **Projects → New project**
+or [POST /v1/projects](../README.md#provision-a-project). Choose a profile,
+set trusted HTTPS endpoints and a monthly USD limit, then add provider keys
+if needed. Save the API key and webhook secret when shown. Send only the
+project key to the run API. Keep administrator access separate from clients.
+
+Test real provider access and signed webhook delivery in staging. Use public
+HTTPS hostnames with public DNS records. The Worker validates addresses with
+DNS over HTTPS and disables redirects. Keep request headers, request bodies
+and one-time responses out of logs.
