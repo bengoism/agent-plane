@@ -1,9 +1,13 @@
 # Deploy agent-plane
 
+Read the [architecture overview](architecture.md#cloudflare-deployment) and
+[security model](../SECURITY.md) before provisioning. Reserve one database
+for one coordinator deployment.
+
 Use Bash, Node 22.18+ or 24, authenticated `gh`, and a Cloudflare account with Containers enabled.
 Run from the repo root. Keep shell tracing off and store credentials outside the checkout.
 
-### 1. Bootstrap an empty, dedicated PostgreSQL database
+## 1. Bootstrap an empty, dedicated PostgreSQL database
 
 Use an owner connection with TLS and privileges to create and grant roles.
 Keep this migration login separate from the runtime login.
@@ -32,7 +36,7 @@ retry. Subsequent UI rotations supersede those saved project credentials.
 An explicit `PLANE_BACKEND_PASSWORD` (printable ASCII) overrides the saved
 password. Update Hyperdrive if it changes.
 
-### 2. Create private storage and an uncached connection
+## 2. Create private storage and an uncached connection
 
 ```bash
 npx wrangler login
@@ -45,7 +49,7 @@ the database host over TLS as `plane_backend` using the saved password.
 Disable caching so credential rotations and suspensions take effect immediately.
 Copy the Hyperdrive ID. Keep the owner URL out of Cloudflare.
 
-### 3. Upload Worker secrets
+## 3. Upload Worker secrets
 
 Upload only the three platform secrets below. Accept creation of the draft
 Worker on first use. Supply the two optional provider defaults with
@@ -57,10 +61,15 @@ node -e 'const {ADMIN_TOKEN,RUNNER_SECRET,ENCRYPTION_KEY}=require("node:util").p
   process.stdout.write(JSON.stringify({ADMIN_TOKEN,RUNNER_SECRET,ENCRYPTION_KEY}))' < "$file" | npx wrangler secret bulk
 ```
 
-### 4. Enable releases and check the next push to main
+## 4. Enable releases and check the next push to main
+
+Pull requests run typecheck, tests and a Wrangler dry run on Node 22 and 24.
+To check the Worker and both images locally with Docker running, use
+`npx wrangler deploy --dry-run --outdir dist`. Only pushes to `main` can
+run migrations and deploy. Deployment depends on successful migrations.
 
 Use a Cloudflare deploy token scoped to the target account with Worker and Container publishing access.
-Set repository Actions secrets and variables. Omit the public URL variable to skip CI smoke tests.
+Set repository Actions secrets and variables. Omit the public URL variable to skip the CI health check.
 
 ```bash
 printf %s "$DATABASE_MIGRATOR_URL" | gh secret set DATABASE_MIGRATOR_URL
@@ -89,11 +98,11 @@ for (const path of ["/ui", "/v1/projects"]) {
 JS
 ```
 
-### 5. Provision projects
+## 5. Provision projects
 
 Sign in at `/ui` as `admin` with `ADMIN_TOKEN`. Use **Projects → New project**
-or [POST /v1/projects](../README.md#provision-a-project). Choose a profile,
-set trusted HTTPS endpoints and a monthly USD limit, then add provider keys
+or [POST /v1/projects](architecture.md#provision-a-project). Choose a profile,
+set trusted HTTPS endpoints and a [monthly USD limit](metering.md#monthly-budgets), then add provider keys
 if needed. Save the API key and webhook secret when shown. Send only the
 project key to the run API. Keep administrator access separate from clients.
 
@@ -102,3 +111,11 @@ HTTPS hostnames with public DNS records. The Worker validates addresses with
 DNS over HTTPS. A dedicated webhook-only container uses the pinned IP for
 every attempt and disables redirects. Keep request headers, request bodies
 and one-time responses out of logs.
+
+## Maintaining migrations
+
+Add sorted SQL files under `migrations/` without transaction control.
+Only the migration owner runs `npm run db:migrate` and `npm run db:status`.
+The [migration runner](../src/storage/migrate.ts) takes a transaction-scoped
+advisory lock, verifies SHA-256 checksums and commits the schema and ledger
+together. Keep applied files immutable.
