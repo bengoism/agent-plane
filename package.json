@@ -1,0 +1,22 @@
+{
+  "name": "agent-plane",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "run:local": "node src/runner/cli.ts",
+    "smoke:codex": "node scripts/smoke-codex-mcp.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "jpeg-js": "^0.4.4",
+    "typescript": "5.9"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  }
+}
