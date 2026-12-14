@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, statSync, writeFileSync } from "node:fs";
 import { Effect, Fiber } from "effect";
 import type { RunConfig, NormalizedRunEvent } from "../src/contracts/index.ts";
 import { ClaudeSdkHarnessLayer, type QueryFactory } from "../src/runner/claude-sdk-adapter.ts";
@@ -30,6 +30,9 @@ test("SDK bills repeated assistant IDs once and includes mixed-model subagents, 
     home = options.cwd!;
     url = (options.mcpServers!.books as { url: string }).url;
     assert.equal(options.maxBudgetUsd, 1);
+    assert.deepEqual(options.tools, ["Agent"]);
+    assert.deepEqual(options.allowedTools, ["Agent", "mcp__books"]);
+    assert.equal(options.permissionMode, "dontAsk");
     assert(options.env?.ANTHROPIC_API_KEY === apiKey);
     assert(!JSON.stringify(options).includes(token));
     return {
@@ -103,3 +106,32 @@ for (const mode of ["interrupt", "signal", "timeout", "budget", "failure"] as co
     await revoked;
   });
 }
+
+test("SDK pre-approves shell tools in a disposable workspace and masks the proxy", async () => {
+  const events: NormalizedRunEvent[] = [], trace: unknown[] = [];
+  let home = "", cwd = "", url = "";
+  const factory: QueryFactory = ({ options }) => {
+    const tools = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "Agent"];
+    assert.deepEqual(options.tools, tools);
+    assert.deepEqual(options.allowedTools, [...tools, "mcp__books"]);
+    assert.equal(options.permissionMode, "dontAsk");
+    assert.equal(options.env?.RUNNER_SECRET, undefined);
+    home = options.env!.CLAUDE_CONFIG_DIR!;
+    cwd = options.cwd!;
+    assert.equal(home, options.env?.HOME);
+    assert.notEqual(home, cwd);
+    for (const dir of [home, cwd]) assert.equal(statSync(dir).mode & 0o777, 0o700);
+    writeFileSync(cwd + "/result", "ok");
+    url = (options.mcpServers!.books as { url: string }).url;
+    return {
+      async *[Symbol.asyncIterator]() { yield { ...result, result: url + " " + token }; },
+      close() {},
+    };
+  };
+  const summary = await Effect.runPromise(runHarness({ config: { ...config, allowShell: true },
+    trace: v => trace.push(v) }, e => events.push(e)).pipe(Effect.provide(ClaudeSdkHarnessLayer(factory))));
+  assert.equal(summary.outcome, "completed");
+  assert(!existsSync(home) && !existsSync(cwd));
+  assert(!JSON.stringify([trace, events]).includes(url) && !JSON.stringify([trace, events]).includes(token));
+  await assert.rejects(fetch(url));
+});

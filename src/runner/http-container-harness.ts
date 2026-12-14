@@ -47,7 +47,9 @@ export const HttpContainerHarnessLayer = (kind: "codex" | "claude-sdk", transpor
       }).pipe(Effect.timeout(10000), Effect.catch(() => Effect.logWarning("Container cancellation failed")));
       const consume = Effect.tryPromise({
         try: async signal => {
-          const res = await post("", signal, JSON.stringify(config));
+          // Older private runners strictly reject unknown keys. Omission keeps shell off.
+          const payload = config.allowShell ? config : { ...config, allowShell: undefined };
+          const res = await post("", signal, JSON.stringify(payload));
           if (!res.ok || !res.body) {
             await res.body?.cancel();
             throw new HarnessError();

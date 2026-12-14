@@ -58,6 +58,14 @@ export class LocalStore implements ControlPlaneStore {
         UPDATE runs SET snapshot=json_set(snapshot,'$.profile','minimal') WHERE json_extract(snapshot,'$.profile')='light-mcp';
         PRAGMA user_version=1;
       `);
+      if (this.db.prepare("PRAGMA user_version").get()?.user_version === 1) this.db.exec(`
+        ALTER TABLE environments ADD COLUMN allow_shell INTEGER NOT NULL DEFAULT 0 CHECK(allow_shell IN (0,1));
+        UPDATE environments SET allow_shell=1, updated_at=CURRENT_TIMESTAMP WHERE slug='dev';
+        INSERT INTO environments(slug,name,image_ref,egress_mode,resource_tier,allow_shell,enabled)
+        VALUES ('browser-office','Browser and office','browser-office','restricted','standard-3',1,1)
+        ON CONFLICT(slug) DO NOTHING;
+        PRAGMA user_version=2;
+      `);
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.close();
@@ -73,8 +81,8 @@ export class LocalStore implements ControlPlaneStore {
 
   createEnvironment(value: Environment) {
     return sql(() => {
-      const row = this.db.prepare(`INSERT INTO environments(slug,name,image_ref,egress_mode,allowed_hosts,resource_tier,enabled)
-        VALUES (?,?,?,?,?,?,?) ON CONFLICT(slug) DO NOTHING RETURNING *`).get(...environmentParams(value.slug, value));
+      const row = this.db.prepare(`INSERT INTO environments(slug,name,image_ref,egress_mode,allowed_hosts,resource_tier,enabled,allow_shell)
+        VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(slug) DO NOTHING RETURNING *`).get(...environmentParams(value.slug, value));
       return row && environmentRow(row);
     });
   }
@@ -84,7 +92,8 @@ export class LocalStore implements ControlPlaneStore {
       const [id, ...params] = environmentParams(slug, value);
       const row = this.db.prepare(`UPDATE environments SET name=coalesce(?,name),image_ref=coalesce(?,image_ref),
         egress_mode=coalesce(?,egress_mode),allowed_hosts=coalesce(?,allowed_hosts),resource_tier=coalesce(?,resource_tier),
-        enabled=coalesce(?,enabled),updated_at=CURRENT_TIMESTAMP WHERE slug=? RETURNING *`).get(...params, id!);
+        enabled=coalesce(?,enabled),allow_shell=coalesce(?,allow_shell),updated_at=CURRENT_TIMESTAMP
+        WHERE slug=? RETURNING *`).get(...params, id!);
       return row && environmentRow(row);
     });
   }

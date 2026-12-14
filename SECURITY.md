@@ -37,6 +37,26 @@ data. Remove tokens, request bodies, traces and identifying details.
 Keep secrets out of names, prompts, URLs, metadata and logs. See the
 [deployment checklist](docs/deploy.md) for role separation and secret setup.
 
+## Shell execution
+
+Reserve [shell-enabled environments](docs/environments.md#shell-access) for
+trusted projects and inputs. Migration 0005 enables shell on `dev` and seeds
+`browser-office` with shell enabled. The default `minimal` keeps shell off.
+Treat prompts, documents and tool output as potential sources of instructions.
+
+Cloudflare provides a disposable microVM per turn. Codex uses
+`danger-full-access` for shell-enabled container turns. Claude SDK pre-approves
+Bash and file operations. A separate working directory prevents accidental
+mixing of files with configuration. It provides no isolation between processes
+with the same UID. Although the child environment excludes `RUNNER_SECRET`,
+code can access same-user process data, provider credentials and loopback
+capabilities. Masking and HTTPS restrictions cannot prevent all disclosure.
+An external egress gateway for provider keys and MCP tokens is planned for v2.
+
+Compose reuses runner containers, so code can affect other turns. On a local
+host, Claude commands run with the host user's privileges. Use dedicated,
+isolated hosts for trusted work and keep shell off for untrusted workloads.
+
 ## Custom images
 
 [Custom Dockerfiles](docs/environments.md) are for trusted, single-tenant

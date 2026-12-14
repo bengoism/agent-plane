@@ -82,10 +82,11 @@ test("a Docker cancel can arrive before launch without blocking the next turn", 
   assert.equal(launched, 1);
 });
 
-test("Worker selects both profiles and consumes normalized NDJSON plus masked trace frames", async t => {
+test("Worker selects all three profiles and consumes normalized NDJSON plus masked trace frames", async t => {
   const apiKey = crypto.randomUUID();
   const { env, paths } = await setup(t, (ctx, emit) => Effect.sync(() => {
     assert(ctx.apiKey === apiKey);
+    assert.equal(ctx.config.allowShell, ctx.config.containerProfile === "minimal" ? undefined : true);
     assert(!JSON.stringify(ctx.config).includes(apiKey));
     const { runId } = ctx.config;
     const summary = { runId, durationMs: 10, outcome: "completed" as const, usage: emptyUsage() };
@@ -94,16 +95,18 @@ test("Worker selects both profiles and consumes normalized NDJSON plus masked tr
     emit({ ...summary, type: "run.completed", ts: "", seq: 2 });
     return summary;
   }));
-  for (const harness of ["codex", "claude-sdk"] as const) {
+  for (const containerProfile of ["dev", "minimal", "browser-office"]) {
     const events: NormalizedRunEvent[] = [], trace: unknown[] = [];
-    const body = harness === "codex" ? config : { ...config, harness, model: "claude-sonnet-5-5", containerProfile: "minimal" as const };
+    const harness = containerProfile === "dev" ? "codex" : "claude-sdk";
+    const body: RunConfig = { ...config, harness, model: harness === "codex" ? config.model : "claude-sonnet-5-5",
+      containerProfile, allowShell: containerProfile !== "minimal" };
     const summary = await Effect.runPromise(runHarness({ config: body, environment: { ...environment, imageRef: body.containerProfile }, apiKey, trace: v => trace.push(v) }, e => events.push(e))
       .pipe(Effect.provide(CloudflareContainerHarnessLayer(harness, env))));
     assert.equal(summary.outcome, "completed");
     assert.equal(events[0]?.type === "text" && events[0].text, "åäö");
     assert.deepEqual(trace, [{ foo: "[redacted]", nested: "[redacted]" }]);
   }
-  assert.deepEqual(paths, ["dev/internal/runs", "minimal/internal/runs"]);
+  assert.deepEqual(paths, ["dev/internal/runs", "minimal/internal/runs", "browser-office/internal/runs"]);
 });
 
 test("interrupt sends cancel, awaits the container finalizer and drains late TERM usage", async t => {

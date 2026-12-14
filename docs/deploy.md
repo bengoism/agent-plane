@@ -66,7 +66,7 @@ node -e 'const {ADMIN_TOKEN,RUNNER_SECRET,ENCRYPTION_KEY}=require("node:util").p
 ## 4. Enable releases and check the next push to main
 
 Pull requests run typecheck, tests and a Wrangler dry run on Node 22 and 24.
-To check the Worker and both images locally with Docker running, use
+To check the Worker and all three images locally with Docker running, use
 `npx wrangler deploy --dry-run --outdir dist`. Only pushes to `main` can
 run migrations and deploy. Deployment depends on successful migrations.
 
@@ -100,8 +100,11 @@ for (const path of ["/ui", "/v1/projects"]) {
 JS
 ```
 
-Wrangler builds a local `agent-plane-runner-base:local` for the development
-image, then builds both named images for `RunnerContainer`. Use a Docker
+Wrangler builds a local `agent-plane-runner-base:local` for the two derived
+images, then builds `minimal`, `dev` and `browser-office` for `RunnerContainer`.
+The webhook relay always uses `minimal`. Migration 0005 enables shell on `dev`
+and seeds `browser-office` with shell on. Review [shell access](environments.md#shell-access)
+before upgrading. Use a Docker
 builder with access to local tags. Drain active turns before the v2 Durable
 Object migration removes the two previous runner classes. The coordinator
 is unchanged. Review [environment upgrades](environments.md#upgrade).

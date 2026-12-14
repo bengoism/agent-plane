@@ -5,8 +5,9 @@ import { ConflictError, NotFoundError, ValidationError } from "../errors.ts";
 import { ControlPlaneStore } from "../storage/index.ts";
 import type { Options } from "./config.ts";
 
-const { slug, name, imageRef, egressMode, allowedHosts, resourceTier, enabled } = environment.fields;
+const { slug, name, imageRef, egressMode, allowedHosts, resourceTier, enabled, allowShell } = environment.fields;
 const updates = {
+  allowShell: S.optionalKey(allowShell),
   name: S.optionalKey(name), imageRef: S.optionalKey(imageRef), egressMode: S.optionalKey(egressMode),
   allowedHosts: S.optionalKey(allowedHosts), resourceTier: S.optionalKey(resourceTier), enabled: S.optionalKey(enabled),
 };
@@ -32,7 +33,7 @@ export const environmentRequest = Effect.fnUntraced(function*(options: Options, 
   if (path === "/v1/environments" && method === "POST") {
     const input = yield* decode(create, body);
     const value = yield* store.createEnvironment({
-      egressMode: "restricted", resourceTier: "standard-1", enabled: true, allowedHosts: [], ...input,
+      egressMode: "restricted", resourceTier: "standard-1", enabled: true, allowShell: false, allowedHosts: [], ...input,
     });
     if (!value) return yield* new ConflictError({ message: "Environment already exists" });
     return view(value);

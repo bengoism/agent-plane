@@ -262,7 +262,7 @@ HTTPS policy. Admins can read, insert and update rows. Tenant RLS exposes
 only enabled environments for reading. At admission the coordinator checks
 the project default against the catalog and configured backend, then passes
 the current policy to the runner Durable Object. A single class selects
-`minimal` or `dev` by image reference. Both start with direct Internet access
+`minimal`, `dev` or `browser-office` by image reference. All start with direct Internet access
 disabled. HTTPS interception checks each origin against the turn policy.
 
 Webhook delivery uses a separate on-demand `standard-1` instance of the minimal
@@ -270,8 +270,9 @@ image in webhook-only mode. It receives signed payloads over an authenticated
 internal request and connects directly to the checked public IP using the
 original TLS hostname. Allow for cold starts in delivery latency and cost.
 
-Both images run as the unprivileged Node user. Neither adapter grants general
-shell access. Installing additional software does not expose it as an agent tool.
+All images run as the unprivileged Node user. The control plane copies
+[environment shell access](environments.md#shell-access) into the internal
+run contract on each turn.
 The private runner accepts authenticated `POST /internal/runs` and
 `POST /internal/runs/:id/cancel`. Never publish its port.
 
@@ -316,7 +317,7 @@ and MCP origins outside the process.
 ## Standalone Node runner
 
 For live Codex use, install Codex CLI 0.177.3 and configure its credentials. When no API key is set, the standalone runner
-links the existing Codex login into a temporary home. It runs one ephemeral turn
+links the existing Codex login into a temporary home. By default it runs one ephemeral turn
 in an empty directory with a read-only sandbox, shell, plugins, apps and subagents disabled.
 
 ```sh

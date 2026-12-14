@@ -5,6 +5,7 @@ import { Effect, Fiber, Layer, ManagedRuntime, Schema as S } from "effect";
 import { decode, RunContract } from "../contracts/index.ts";
 import { PayloadTooLargeError, ValidationError } from "../errors.ts";
 import { publicAddress, sendPinned } from "../server/webhooks.ts";
+import { CodexHarnessAdapter } from "./codex-adapter.ts";
 import { runHarness } from "./harness.ts";
 import { registry, type HarnessRegistry } from "./registry.ts";
 import { redact } from "./redact.ts";
@@ -28,7 +29,10 @@ export const relay = Effect.fnUntraced(function*(input: unknown, send: typeof se
   yield* send({ url, address, host: url.hostname }, headers, body).pipe(Effect.timeout(3000));
 });
 
-export function createContainerServer(secret: string, adapters: HarnessRegistry = registry, webhookOnly = false) {
+// Standard containers block the nested user namespaces required by bubblewrap.
+const containerRegistry = { ...registry, codex: CodexHarnessAdapter.layer("codex", "danger-full-access") };
+
+export function createContainerServer(secret: string, adapters: HarnessRegistry = containerRegistry, webhookOnly = false) {
   if (!secret) throw new Error("Missing runner credential");
   const expected = digest("Bearer " + secret);
   const runtime = ManagedRuntime.make(Layer.empty);
@@ -118,7 +122,7 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const app = createContainerServer(process.env.RUNNER_SECRET ?? "", registry, process.env.WEBHOOK_ONLY === "1");
+  const app = createContainerServer(process.env.RUNNER_SECRET ?? "", containerRegistry, process.env.WEBHOOK_ONLY === "1");
   app.server.listen(8080, "0.0.0.0");
   process.once("SIGTERM", app.close);
   process.once("SIGINT", app.close);

@@ -26,7 +26,7 @@ test("self-host requires admin, runtime login, encryption and private runner con
   assert.deepEqual([port, host, dir], [8787, "0.0.0.0", "/data/traces"]);
   const custom = await read({ RUNNER_ENVIRONMENTS: env.RUNNER_ENVIRONMENTS + ",data-py=http://python:8080",
     PUBLIC_ORIGIN: "https://plane.example.org" });
-  const value = { slug: "data-py", name: "Data", imageRef: "minimal", enabled: true,
+  const value = { slug: "data-py", name: "Data", imageRef: "minimal", enabled: true, allowShell: false,
     resourceTier: "standard-1", egressMode: "restricted", allowedHosts: [] } as const;
   assert(!options.runnerAvailable(value));
   assert(custom.options.runnerAvailable(value));

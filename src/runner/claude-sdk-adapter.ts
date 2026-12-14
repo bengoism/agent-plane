@@ -1,13 +1,11 @@
 import { query, type Options } from "@anthropic-ai/claude-agent-sdk";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { Effect, Exit, Layer, Schema as S, Scope } from "effect";
 import { decode, RunContract, type EventBody, type Outcome, type Usage } from "../contracts/index.ts";
 import { addUsage, emptyUsage } from "../contracts/usage.ts";
 import { BudgetExceededError, HarnessError, ValidationError } from "../errors.ts";
 import { Harness, withDeadline, type Emit, type HarnessAdapter, type RunContext } from "./harness.ts";
 import { startMcpProxy } from "./mcp-proxy.ts";
+import { turnDirectories } from "./workspace.ts";
 import { mask, redact } from "./redact.ts";
 
 export type QueryFactory = (input: { prompt: string; options: Options }) =>
@@ -57,7 +55,7 @@ export class ClaudeSdkHarnessAdapter implements HarnessAdapter {
   constructor(factory: QueryFactory = query) { this.factory = factory; }
 
   run = Effect.fnUntraced({ self: this }, function*(ctx: RunContext, emit: Emit) {
-    const { runId, model, harness, mcpServers, budget, prompt } = yield* decode(RunContract, ctx.config);
+    const { runId, model, harness, mcpServers, budget, prompt, allowShell = false } = yield* decode(RunContract, ctx.config);
     if (harness !== this.kind || !["claude-opus-5-5", "claude-sonnet-5-5"].includes(model)) {
       return yield* new ValidationError({ message: "Invalid request" });
     }
@@ -143,9 +141,8 @@ export class ClaudeSdkHarnessAdapter implements HarnessAdapter {
 
     send({ type: "run.started", harness, model });
     const work = Effect.scoped(Effect.gen(function*() {
-      const home = yield* Effect.acquireRelease(Effect.tryPromise({
-        try: () => mkdtemp(join(tmpdir(), "plane-claude-")), catch: () => new HarnessError(),
-      }), path => Effect.promise(() => rm(path, { recursive: true, force: true, maxRetries: 3 })));
+      const { home, cwd, env } = yield* turnDirectories(allowShell);
+      const tools = allowShell ? ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "Agent"] : ["Agent"];
       const proxies = yield* Scope.fork(yield* Effect.scope);
       const servers: NonNullable<Options["mcpServers"]> = Object.create(null);
       for (const spec of mcpServers) {
@@ -155,11 +152,11 @@ export class ClaudeSdkHarnessAdapter implements HarnessAdapter {
       }
       const abortController = new AbortController();
       const options: Options = {
-        cwd: home, model, abortController, maxBudgetUsd: budget.maxUsd, persistSession: false,
-        env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: home,
+        cwd, model, abortController, maxBudgetUsd: budget.maxUsd, persistSession: false,
+        env: { ...env, PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: home,
           NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS, ANTHROPIC_API_KEY: ctx.apiKey ?? process.env.ANTHROPIC_API_KEY,
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
-        tools: ["Agent"], allowedTools: ["Agent", ...mcpServers.map(s => "mcp__" + s.name)],
+        tools, allowedTools: [...tools, ...mcpServers.map(s => "mcp__" + s.name)],
         permissionMode: "dontAsk", settingSources: [], strictMcpConfig: true, mcpServers: servers,
         mcpServersDelivery: "initialize",
       };

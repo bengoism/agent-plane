@@ -104,6 +104,7 @@ async function exercise(t: TestContext, source?: Transaction | string) {
   const provider = crypto.randomUUID(), replacement = crypto.randomUUID(), fallback = crypto.randomUUID();
   const used: string[] = [];
   const modes: string[] = [];
+  const shell: (boolean | undefined)[] = [];
   const adapter = Layer.succeed(Harness, {
     kind: "codex",
     run: (ctx, emit) => Effect.sync(() => {
@@ -111,6 +112,7 @@ async function exercise(t: TestContext, source?: Transaction | string) {
       const text = ctx.apiKey!;
       used.push(text);
       modes.push(ctx.environment!.egressMode);
+      shell.push(ctx.config.allowShell);
       ctx.trace?.({ [text]: text });
       emit({ type: "text", runId, ts: "", seq: 1, text });
       return { runId, usage: { ...emptyUsage(), costUsdNanos: 100000000 }, durationMs: 1, outcome: "completed" as const };
@@ -151,22 +153,25 @@ async function exercise(t: TestContext, source?: Transaction | string) {
   const added = await call(catalog, "POST", custom);
   assert.equal(added.status, 201);
   assert.deepEqual(await added.json(), { ...custom, egressMode: "restricted", resourceTier: "standard-1",
-    allowedHosts: [], enabled: true, runnerAvailable: false });
+    allowedHosts: [], enabled: true, allowShell: false, runnerAvailable: false });
   assert.equal((await call(catalog, "POST", custom)).status, 409);
+  const optedIn = await call(catalog, "POST", { ...custom, slug: "opt-" + slug, enabled: false, allowShell: true });
+  assert.equal(optedIn.status, 201);
+  assert.equal((await optedIn.json()).allowShell, true);
   assert.equal((await create({ defaultProfile: slug })).status, 400);
   const edit = (data: unknown, id = slug) => call(catalog + "/" + id, "PATCH", data);
   for (const host of ["*.example.org", "localhost", "local.internal", "a..com", "example.com.",
     "https://example.com", "127.1", "0x7f.0.0.1", "[::1]", "169.254.169.254", "example.org:443", "user@example.org"]) {
     assert.equal((await edit({ allowedHosts: [host] })).status, 400);
   }
-  for (const bad of [{}, { slug }, { enabled: 1 }, { resourceTier: "large" }, { allowedHosts: [1] }, { egressMode: "open" }]) {
+  for (const bad of [{}, { slug }, { enabled: 1 }, { allowShell: "true" }, { resourceTier: "large" }, { allowedHosts: [1] }, { egressMode: "open" }]) {
     assert.equal((await edit(bad)).status, 400);
   }
   for (const imageRef of ["https://user:pass@example.org/image", "user:pass@example.org/image", "file:///image"]) {
     assert.equal((await edit({ imageRef })).status, 400);
   }
   assert.equal((await edit({ imageRef: "registry.example.org:5000/repo/image@sha256:" + "a".repeat(64) })).status, 200);
-  const changes = { allowedHosts: ["docs.example.org"], resourceTier: "standard-3", enabled: false, imageRef: "dev" };
+  const changes = { allowedHosts: ["docs.example.org"], resourceTier: "standard-3", enabled: false, allowShell: true, imageRef: "dev" };
   assert.deepEqual(await (await edit(changes)).json(), { ...custom, ...changes, egressMode: "restricted", runnerAvailable: true });
   assert.equal((await create({ defaultProfile: slug })).status, 400);
   const created = await create({ defaultProfile: "light-mcp" });
@@ -177,8 +182,13 @@ async function exercise(t: TestContext, source?: Transaction | string) {
   assert.equal((await call(catalog, "POST", custom, apiKey)).status, 401);
   assert.equal((await call(catalog + "/" + slug, "PATCH", { enabled: true }, apiKey)).status, 401);
   const visible = await (await call(catalog, "GET", undefined, apiKey)).json();
-  assert.deepEqual(visible.environments.map((e: { slug: string }) => e.slug), ["dev", "minimal"]);
+  assert.deepEqual(visible.environments.map((e: { slug: string }) => e.slug), ["browser-office", "dev", "minimal"]);
   assert((await (await call(catalog)).json()).environments.some((e: { slug: string }) => e.slug === slug));
+  assert.deepEqual(visible.environments.map((e: { allowShell: boolean }) => e.allowShell), [true, true, false]);
+  assert.deepEqual(visible.environments[0], {
+    slug: "browser-office", name: "Browser and office", imageRef: "browser-office", resourceTier: "standard-3",
+    egressMode: "restricted", allowedHosts: [], enabled: true, allowShell: true, runnerAvailable: true,
+  });
   assert.equal(first.defaultProfile, "minimal");
   assert.match(apiKey, /^ap_live_[a-f0-9]{64}$/);
   assert.match(webhookSecret, /^whsec_/);
@@ -196,11 +206,15 @@ async function exercise(t: TestContext, source?: Transaction | string) {
   const before = await stored();
   assert(before.providerKeysEnc && !before.providerKeysEnc.includes(provider));
   assert.equal(await Effect.runPromise(open(key, before.id, "webhook_secret", before.webhookSecretEnc!)), webhookSecret);
+  assert.equal((await call("runs", "POST", { ...run, allowShell: true }, apiKey)).status, 400);
+  assert.equal((await call(catalog + "/minimal", "PATCH", { allowShell: true }, apiKey)).status, 401);
+  assert.equal((await call("runs", "POST", { ...run, profile: "browser-office" }, apiKey)).status, 400);
   const result = await call("runs", "POST", { ...run, profile: "light-mcp", metadata: { message: provider } }, apiKey);
   assert.equal(result.status, 202);
   const runPath = "runs/" + (await result.json()).runId;
   await app.idle();
   assert(used[0] === provider);
+  assert.deepEqual(shell, [false]);
   const read = async (suffix = "") => call(runPath + suffix, "GET", undefined, apiKey);
   const info = await (await read()).json();
   assert.equal(info.maxUsdNanos, 1250000000);
@@ -209,11 +223,12 @@ async function exercise(t: TestContext, source?: Transaction | string) {
   if (!source) assert(!(await readFile(join(dir, "plane.sqlite"))).includes(provider));
   platform.codexApiKey = fallback;
   const follow = () => call(runPath + "/messages", "POST", { text: "again" }, apiKey);
+  assert.equal((await call(runPath + "/messages", "POST", { text: "again", allowShell: true }, apiKey)).status, 400);
   const start = () => call("runs", "POST", run, apiKey);
   assert.equal((await edit({ enabled: false }, "minimal")).status, 200);
   assert.equal((await start()).status, 400);
   assert.equal((await follow()).status, 400);
-  assert.equal((await edit({ enabled: true, egressMode: "unrestricted" }, "minimal")).status, 200);
+  assert.equal((await edit({ enabled: true, allowShell: true, egressMode: "unrestricted" }, "minimal")).status, 200);
   const updated = await (await patch({ name: "New name", status: "suspended",
     providerKeys: { managedEnvironmentId: "env_1", codexApiKey: replacement } })).json();
   verify(updated);
@@ -235,6 +250,11 @@ async function exercise(t: TestContext, source?: Transaction | string) {
   assert.equal((await start()).status, 202);
   await app.idle();
   assert(used[2] === fallback);
+  assert.deepEqual(shell, [false, true, true]);
+  assert.equal((await edit({ allowShell: false }, "minimal")).status, 200);
+  assert.equal((await follow()).status, 202);
+  await app.idle();
+  assert.equal(shell.at(-1), false);
   delete platform.codexApiKey;
   assert.equal((await start()).status, 422);
   const rotated = await call(path + "/rotate-key", "POST");
@@ -311,7 +331,7 @@ if (url) test("PostgreSQL backend provisioning and tenant isolation", async t =>
   await sql.unsafe("SET ROLE agent_plane_tenant");
   await sql`SELECT set_config('app.project_id',${project.id},false)`;
   assert.deepEqual((await sql`SELECT slug FROM projects`).map(row => row.slug), [project.slug]);
-  assert.deepEqual((await sql`SELECT slug FROM environments ORDER BY slug`).map(row => row.slug), ["dev", "minimal"]);
+  assert.deepEqual((await sql`SELECT slug FROM environments ORDER BY slug`).map(row => row.slug), ["browser-office", "dev", "minimal"]);
   await assert.rejects(sql`UPDATE environments SET enabled=true`, /permission denied/);
   await assert.rejects(sql`INSERT INTO environments DEFAULT VALUES`, /permission denied/);
   await assert.rejects(sql`UPDATE projects SET name='forbidden'`, /permission denied/);
@@ -332,9 +352,30 @@ test("SQLite upgrades legacy profiles once and preserves history and operator ed
     assert.deepEqual(await Effect.runPromise(store.get("id")), { profile: "minimal", metadata: { value: "light-mcp" } });
     assert.equal((await Effect.runPromise(store.environments(undefined, "studio-heavy")))[0]?.enabled, false);
     await Effect.runPromise(store.patchEnvironment("minimal", { enabled: false }));
+    await Effect.runPromise(store.patchEnvironment("dev", { allowShell: false }));
   } finally { store.close(); }
   const reopened = new LocalStore(dir);
   try {
-    assert.deepEqual((await Effect.runPromise(reopened.environments("demo"))).map(e => e.slug), ["dev"]);
+    assert.deepEqual((await Effect.runPromise(reopened.environments("demo"))).map(e => [e.slug, e.allowShell]),
+      [["browser-office", true], ["dev", false]]);
   } finally { reopened.close(); }
+});
+
+test("SQLite upgrades a version 1 catalog without replacing a custom browser-office environment", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "catalog-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const db = new DatabaseSync(join(dir, "plane.sqlite"));
+  try {
+    db.exec(`PRAGMA user_version=1;
+      CREATE TABLE environments(slug TEXT PRIMARY KEY, name TEXT, image_ref TEXT, egress_mode TEXT,
+        resource_tier TEXT, allowed_hosts TEXT DEFAULT '[]', enabled INTEGER DEFAULT 1, updated_at TEXT);
+      INSERT INTO environments(slug,name,image_ref,egress_mode,resource_tier,enabled) VALUES
+        ('dev','Development','dev','restricted','standard-2',1),
+        ('browser-office','Custom','custom','restricted','standard-1',0);`);
+  } finally { db.close(); }
+  const store = new LocalStore(dir);
+  try {
+    assert.deepEqual((await Effect.runPromise(store.environments())).map(e => [e.slug, e.imageRef, e.enabled, e.allowShell]),
+      [["browser-office", "custom", false, false], ["dev", "dev", true, true], ["minimal", "minimal", true, false]]);
+  } finally { store.close(); }
 });

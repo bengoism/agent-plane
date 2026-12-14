@@ -25,6 +25,9 @@ export function readCounters(body: string, seen: Set<string>, onUsage: (delta: T
         const fields = Object.fromEntries(log.attributes.map(({ key, value }) =>
           [key, value.intValue ?? value.stringValue]));
         if (fields["event.kind"] !== "response.completed" || seen.has(log.observedTimeUnixNano)) continue;
+        // The SSE transport reports completion before the separate usage record.
+        // Only skip the marker with no counters, never a partial usage record.
+        if (fields["event.name"] === "codex.sse_event" && !Object.keys(fields).some(k => k.endsWith("_token_count"))) continue;
         const delta = {
           inputTokens: Number(fields.input_token_count),
           cachedInputTokens: Number(fields.cached_token_count),

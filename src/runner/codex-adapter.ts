@@ -1,5 +1,5 @@
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { symlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { Deferred, Effect, Exit, Layer, Scope } from "effect";
 import { BudgetExceededError, HarnessError, ValidationError } from "../errors.ts";
@@ -8,6 +8,7 @@ import { codexParser } from "./codex-jsonl.ts";
 import { Harness, withDeadline, type Emit, type HarnessAdapter, type RunContext } from "./harness.ts";
 import { startMcpProxy } from "./mcp-proxy.ts";
 import { addUsage, emptyUsage, startMeter } from "./meter.ts";
+import { turnDirectories } from "./workspace.ts";
 import { execute } from "./process.ts";
 import { mask, redact } from "./redact.ts";
 
@@ -15,20 +16,24 @@ const io = <A>(task: () => Promise<A>) => Effect.uninterruptible(
   Effect.tryPromise({ try: task, catch: () => new HarnessError() }),
 );
 
+type ShellSandbox = "workspace-write" | "danger-full-access";
+
 export class CodexHarnessAdapter implements HarnessAdapter {
   readonly kind = "codex";
   private readonly executable: string;
+  private readonly shellSandbox: ShellSandbox;
 
-  constructor(executable = "codex") {
+  constructor(executable = "codex", shellSandbox: ShellSandbox = "workspace-write") {
+    this.shellSandbox = shellSandbox;
     this.executable = executable;
   }
 
-  static layer(executable?: string) {
-    return Layer.succeed(Harness, new CodexHarnessAdapter(executable));
+  static layer(executable?: string, shellSandbox?: ShellSandbox) {
+    return Layer.succeed(Harness, new CodexHarnessAdapter(executable, shellSandbox));
   }
 
   run = Effect.fnUntraced({ self: this }, function*(ctx: RunContext, emit: Emit) {
-    const { runId, model, prompt, mcpServers, budget, harness } = yield* decode(RunContract, ctx.config);
+    const { runId, model, prompt, mcpServers, budget, harness, allowShell = false } = yield* decode(RunContract, ctx.config);
     if (harness !== this.kind || model !== "gpt-6.3-astra") {
       return yield* new ValidationError({ message: "Invalid request" });
     }
@@ -37,7 +42,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     const start = performance.now();
     const stopped = yield* Deferred.make<never, HarnessError | BudgetExceededError>();
     let seq = 0;
-    const executable = this.executable;
+    const { executable, shellSandbox } = this;
     let warned = false;
     let usage = emptyUsage();
     let turn: Tokens | undefined;
@@ -79,10 +84,8 @@ export class CodexHarnessAdapter implements HarnessAdapter {
 
     send({ type: "run.started", harness, model });
     const work = Effect.gen(function*() {
-      const home = yield* Effect.acquireRelease(
-        io(() => mkdtemp(join(tmpdir(), "agent-plane-"))),
-        path => Effect.promise(() => rm(path, { recursive: true, force: true, maxRetries: 3 })),
-      );
+      const directories = yield* turnDirectories(allowShell);
+      const { home } = directories;
       // Reuse only the CLI login. No user config, project files or inherited MCP env.
       const login = resolve(process.env.CODEX_HOME ?? join(homedir(), ".codex"), "auth.json");
       if (!ctx.apiKey && !process.env.CODEX_API_KEY) yield* io(() => symlink(login, join(home, "auth.json")));
@@ -94,9 +97,10 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       const settings = ['otel.exporter={otlp-http={endpoint="' + meter.url + '",protocol="json"}}'];
       const args = [
         "exec", "--json", "-m", model, "--ephemeral", "--skip-git-repo-check", "--strict-config",
-        "--sandbox", "read-only", "--disable", "shell_tool", "--disable", "multi_agent",
+        "--sandbox", ...(allowShell ? [shellSandbox] : ["read-only", "--disable", "shell_tool"]),
+        "--disable", "multi_agent",
         "--disable", "plugins", "--disable", "apps", "-c", 'web_search="disabled"',
-        "-c", 'approval_policy="never"', "-c", 'model_reasoning_effort="low"',
+        "-c", 'approval_policy="never"', "-c", allowShell ? 'model_reasoning_effort="medium"' : 'model_reasoning_effort="low"',
       ];
       // Defense in depth for small runs. Charge every input as a cache write
       // and every output at 4x in the CLI's own per-response token guard.
@@ -113,7 +117,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
         settings.push('mcp_servers.' + server.name + '={url="' + proxy.url + '",required=true}');
       }
       yield* io(() => writeFile(join(home, "config.toml"), settings.join("\n"), { flag: "wx", mode: 0o600 }));
-      yield* execute(executable, [...args, "-"], home, prompt, Scope.close(proxies, Exit.void), line => {
+      yield* execute(executable, [...args, "-"], directories, prompt, Scope.close(proxies, Exit.void), line => {
         if (ctx.trace) ctx.trace(redact(JSON.parse(line), secrets));
         parse(line);
       }, ctx.apiKey);
