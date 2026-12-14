@@ -20,7 +20,6 @@ function row(run) {
   task.className = "ttl";
   task.title = run.id;
   name.append(task);
-  if (run.status !== "completed") name.prepend(status(run.status));
   if (run.evalGroupId) name.append(evalLink(run.evalGroupId));
   name.append(el("small", run.project));
   const cost = budget(run);
@@ -32,7 +31,8 @@ function row(run) {
     ? date.toLocaleTimeString("en-GB", { timeStyle: "short" })
     : date.toLocaleDateString("en-GB", { day: "numeric", month: "short" }), "r m started");
   started.title = stamp(run.createdAt);
-  item.append(name, model, el("span", dur(run.durationMs), "r dur"), cost, started);
+  if (failed(run)) item.classList.add("bad");
+  item.append(name, status(run.status), model, el("span", dur(run.durationMs), "r dur"), cost, started);
   return item;
 }
 
@@ -68,10 +68,11 @@ export async function list({ main, signal, problem }) {
     const rows = items.filter(r => [title(r), r.id, r.project, r.harness, r.model, r.evalGroupId]
       .some(v => v?.toLowerCase().includes(text)));
     const spent = rows.reduce((total, r) => total + r.usage.costUsdNanos, 0);
+    const running = rows.filter(r => r.status === "running").length, bad = rows.filter(failed).length;
     lead.replaceChildren(el("b", rows.length + (rows.length === 1 ? " run" : " runs")), " · ",
-      el("b", rows.filter(r => r.status === "running").length + " running"),
-      " · " + rows.filter(failed).length + " need attention · " + money(spent) + " spent");
-    grid.replaceChildren(group("rl h", "Task", "Model", ...["Duration", "Cost", "Started"].map(v => el("span", v, "r"))),
+      el("b", running + " running", running ? "live" : ""), " · ",
+      el("b", bad + " need attention", bad ? "err" : ""), " · " + money(spent) + " spent");
+    grid.replaceChildren(group("rl h", "Task", "Status", "Model", ...["Duration", "Cost", "Started"].map(v => el("span", v, "r"))),
       ...rows.map(row));
     if (!rows.length) grid.append(el("p", "No runs match these filters.", "empty"));
   }
