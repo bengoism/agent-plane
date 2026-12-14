@@ -240,7 +240,7 @@ export class ClaudeSdkHarnessAdapter implements HarnessAdapter {
       const options: Options = {
         cwd, model, abortController, maxBudgetUsd: budget.maxUsd, persistSession: false,
         env: { ...env, PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: home,
-          NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS, ANTHROPIC_API_KEY: ctx.apiKey ?? process.env.ANTHROPIC_API_KEY,
+          ANTHROPIC_API_KEY: ctx.apiKey ?? process.env.ANTHROPIC_API_KEY,
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
         tools, allowedTools: [...tools, ...mcpServers.map(s => "mcp__" + s.name)],
         permissionMode: "dontAsk", settingSources: [], strictMcpConfig: true, mcpServers: servers,

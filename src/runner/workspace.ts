@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, type Scope } from "effect";
 import { HarnessError } from "../errors.ts";
+import { caEnvironment } from "./ca-bundle.ts";
 
 // Tools can leave read-only directory trees. Pin each directory before changing
 // permissions, never following workspace symlinks. Linux O_PATH also opens mode 000.
@@ -48,5 +49,6 @@ export const turnDirectories = Effect.fnUntraced(function*(allowShell: boolean) 
     NODE_PATH: process.env.NODE_PATH,
     PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: process.env.PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD,
   } : {};
-  return { home, cwd, env };
+  const ca = yield* caEnvironment(home, process.env.NODE_EXTRA_CA_CERTS);
+  return { home, cwd, env: { ...env, ...ca } };
 });
