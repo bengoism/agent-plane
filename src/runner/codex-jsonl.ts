@@ -38,6 +38,7 @@ export function codexParser(emit: (event: EventBody) => void, finishTurn: (token
         return emit({ type: "error", message: error?.message ?? "Turn failed" });
       case "turn.completed":
         if (!usage) throw new Error("Missing usage");
+        if (usage.cached_input_tokens + usage.cache_write_input_tokens > usage.input_tokens) throw new Error("Invalid usage");
         return finishTurn({
           inputTokens: usage.input_tokens,
           cachedInputTokens: usage.cached_input_tokens,

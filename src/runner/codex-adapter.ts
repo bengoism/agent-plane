@@ -7,7 +7,7 @@ import { decode, RunContract, type EventBody, type Outcome, type Tokens, type Us
 import { codexParser } from "./codex-jsonl.ts";
 import { Harness, withDeadline, type Emit, type HarnessAdapter, type RunContext } from "./harness.ts";
 import { startMcpProxy } from "./mcp-proxy.ts";
-import { addUsage, emptyUsage, startMeter } from "./meter.ts";
+import { addUsage, emptyUsage, reconcileCodexUsage, startMeter } from "./meter.ts";
 import { turnDirectories } from "./workspace.ts";
 import { execute } from "./process.ts";
 import { mask, redact } from "./redact.ts";
@@ -44,7 +44,8 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     let seq = 0;
     const { executable, shellSandbox } = this;
     let warned = false;
-    let usage = emptyUsage();
+    let measured = emptyUsage();
+    let usage = measured;
     let turn: Tokens | undefined;
     let finished = false;
 
@@ -65,6 +66,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       if (body.type === "error") stop(body.message === "budget reached" ? "budget.exceeded" : "failed");
     }
     function update(next: Usage) {
+      if (next === usage) return;
       usage = next;
       send({ type: "usage", usage });
       const { costUsdNanos } = usage;
@@ -77,9 +79,9 @@ export class CodexHarnessAdapter implements HarnessAdapter {
     const parse = codexParser(send, total => {
       if (turn) throw new Error("Unexpected second turn");
       turn = total;
-      // A single exec turn may contain many model requests. Only use the
-      // aggregate directly when every request necessarily fits the low tier.
-      if (total.inputTokens <= 272_000) update(addUsage(model, emptyUsage(), total));
+      // Check small turns immediately. For larger turns wait for the final
+      // OTLP flush before estimating a residual at the long-context rate.
+      if (total.inputTokens <= 272_000) update(reconcileCodexUsage(model, measured, total));
     }, ctx.trace ? value => JSON.stringify(redact(value, secrets)).slice(0, 4096) : undefined);
 
     send({ type: "run.started", harness, model });
@@ -90,7 +92,8 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       const login = resolve(process.env.CODEX_HOME ?? join(homedir(), ".codex"), "auth.json");
       if (!ctx.apiKey && !process.env.CODEX_API_KEY) yield* io(() => symlink(login, join(home, "auth.json")));
       const meter = yield* startMeter(delta => {
-        if (!turn || turn.inputTokens > 272_000) update(addUsage(model, usage, delta));
+        measured = addUsage(model, measured, delta);
+        update(turn && turn.inputTokens <= 272_000 ? reconcileCodexUsage(model, measured, turn) : measured);
       }, () => stop("failed"));
       secrets.push(meter.url);
       // The loopback URLs are capabilities. Never put them on the command line.
@@ -100,7 +103,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
         "--sandbox", ...(allowShell ? [shellSandbox] : ["read-only", "--disable", "shell_tool"]),
         "--disable", "multi_agent",
         "--disable", "plugins", "--disable", "apps", "-c", 'web_search="disabled"',
-        "-c", 'approval_policy="never"', "-c", allowShell ? 'model_reasoning_effort="medium"' : 'model_reasoning_effort="low"',
+        "-c", 'approval_policy="never"', "-c", allowShell ? 'model_reasoning_effort="high"' : 'model_reasoning_effort="low"',
       ];
       // Defense in depth for small runs. Charge every input as a cache write
       // and every output at 4x in the CLI's own per-response token guard.
@@ -121,10 +124,15 @@ export class CodexHarnessAdapter implements HarnessAdapter {
         if (ctx.trace) ctx.trace(redact(JSON.parse(line), secrets));
         parse(line);
       }, ctx.apiKey);
-      if (!turn || turn.inputTokens !== usage.inputTokens || turn.outputTokens !== usage.outputTokens ||
-          turn.cachedInputTokens !== usage.cachedInputTokens || turn.cacheWriteInputTokens !== usage.cacheWriteInputTokens) {
-        return yield* new HarnessError();
+      const total = turn;
+      if (!total) return yield* new HarnessError();
+      if (total.inputTokens > 272_000) {
+        update(yield* Effect.try({
+          try: () => reconcileCodexUsage(model, measured, total),
+          catch: () => new HarnessError(),
+        }));
       }
+      if (Deferred.isDoneUnsafe(stopped)) return yield* Deferred.await(stopped);
     });
     // Settle the stop reason before waiting for TERM and the final OTLP flush.
     const stopReason = withDeadline(Deferred.await(stopped), ctx);

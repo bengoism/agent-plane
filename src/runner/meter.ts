@@ -3,8 +3,26 @@ import { listen } from "./loopback.ts";
 import { HarnessError } from "../errors.ts";
 import { createServer } from "node:http";
 import { Effect, Schema as S } from "effect";
-import type { Tokens } from "../contracts/index.ts";
+import type { Tokens, Usage } from "../contracts/index.ts";
+import { addUsage } from "../contracts/usage.ts";
 export { emptyUsage, addUsage } from "../contracts/usage.ts";
+
+function ordinaryInput(tokens: Tokens) {
+  return tokens.inputTokens - tokens.cachedInputTokens - tokens.cacheWriteInputTokens;
+}
+
+export function reconcileCodexUsage(model: string, measured: Usage, turn: Tokens): Usage {
+  // Compare disjoint billable categories so a late cache hit can never
+  // replace ordinary input and lower the cumulative cost.
+  const ordinary = Math.max(0, ordinaryInput(turn) - ordinaryInput(measured));
+  const cachedInputTokens = Math.max(0, turn.cachedInputTokens - measured.cachedInputTokens);
+  const cacheWriteInputTokens = Math.max(0, turn.cacheWriteInputTokens - measured.cacheWriteInputTokens);
+  const inputTokens = ordinary + cachedInputTokens + cacheWriteInputTokens;
+  const outputTokens = Math.max(0, turn.outputTokens - measured.outputTokens);
+  if (!inputTokens && !outputTokens) return measured;
+  // Only the unobserved tokens lack request boundaries. Use the turn's tier for them.
+  return addUsage(model, measured, { inputTokens, cachedInputTokens, cacheWriteInputTokens, outputTokens }, turn.inputTokens);
+}
 
 const record = S.Struct({
   observedTimeUnixNano: S.String,

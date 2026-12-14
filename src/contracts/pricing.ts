@@ -1,7 +1,7 @@
 import type { Tokens } from "./index.ts";
 
 // Nanodollars per token. Price each request before summing, never round cache reads.
-export function priceUsdNanos(model: string, tokens: Tokens): number {
+export function priceUsdNanos(model: string, tokens: Tokens, tierInputTokens = tokens.inputTokens): number {
   const { inputTokens: input, cachedInputTokens: cached, cacheWriteInputTokens: writes, outputTokens: output } = tokens;
   if (![input, cached, writes, output].every(n => Number.isSafeInteger(n) && n >= 0) || cached + writes > input) {
     throw new Error("Invalid token counts");
@@ -9,7 +9,7 @@ export function priceUsdNanos(model: string, tokens: Tokens): number {
   let rates: [number, number, number, number];
   switch (model) {
     case "gpt-6.3-astra":
-      rates = input <= 272_000 ? [8000, 400, 10000, 40000] : [16000, 800, 20000, 60000];
+      rates = Math.max(input, tierInputTokens) <= 272_000 ? [8000, 400, 10000, 40000] : [16000, 800, 20000, 60000];
       break;
     case "claude-opus-5-5":
       rates = [4000, 200, 5000, 20000];

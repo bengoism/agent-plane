@@ -2,7 +2,7 @@ import { batch } from "./fixture.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { priceUsdNanos } from "../src/contracts/pricing.ts";
-import { addUsage, emptyUsage, readCounters } from "../src/runner/meter.ts";
+import { addUsage, emptyUsage, readCounters, reconcileCodexUsage } from "../src/runner/meter.ts";
 
 const astra = "gpt-6.3-astra";
 const base = { inputTokens: 272000, cachedInputTokens: 1, cacheWriteInputTokens: 1, outputTokens: 2 };
@@ -32,6 +32,19 @@ test("0.177.3 telemetry uses per-request tiers, skips startup probe and deduplic
   }
   assert.equal(usage.inputTokens, 472001);
   assert.equal(usage.costUsdNanos, 200000 * 8000 + 272001 * 16000);
+});
+
+test("missing cache tokens fit inside added input even when OTLP saw more total input", () => {
+  const measured = addUsage(astra, emptyUsage(), {
+    inputTokens: 100, cachedInputTokens: 90, cacheWriteInputTokens: 10, outputTokens: 2,
+  });
+  const result = reconcileCodexUsage(astra, measured, {
+    inputTokens: 95, cachedInputTokens: 70, cacheWriteInputTokens: 25, outputTokens: 1,
+  });
+  assert.deepEqual(result, {
+    inputTokens: 115, cachedInputTokens: 90, cacheWriteInputTokens: 25, outputTokens: 2,
+    costUsdNanos: measured.costUsdNanos + 15 * 10000,
+  });
 });
 
 test("SSE completion markers leave the matching usage record available for budget checks", () => {
