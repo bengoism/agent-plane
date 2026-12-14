@@ -120,20 +120,34 @@ Start the official [Compose profile](self-host.md#optional-runners) or choose
 
 - LibreOffice Impress and Writer, Poppler, qpdf, Ghostscript, `python-pptx`,
   `python-docx` and pypdf for documents and PDFs.
-- ImageMagick (`montage`), `rsvg-convert`, Cairo, CairoSVG and Pillow for graphics.
-- Fontconfig, fontTools, DejaVu, Liberation, Carlito and Noto fonts.
-- Matplotlib, NumPy, pandas and openpyxl for charts and spreadsheets.
+- ImageMagick (`montage`), `resvg`, `rsvg-convert`, Cairo, CairoSVG and Pillow
+  for graphics. For example, run `resvg input.svg output.png`.
+- Headless OpenCV and the [YuNet model](https://github.com/opencv/opencv_zoo/tree/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet)
+  for offline CPU face detection and crop selection.
+- Fontconfig, fontTools, `eot2ttf`, DejaVu, Liberation, Carlito and Noto fonts.
+- Matplotlib, NumPy, pandas and openpyxl for charts and spreadsheets. Altair
+  and `vl_convert` render Vega-Lite charts to SVG and PNG without a browser.
+
+Shell turns inherit `EMF_PLUS_DISABLE=1` so LibreOffice uses the EMF
+fallback for embedded EMF+ graphics during PDF export. They also inherit
+`YUNET_MODEL_PATH`, the path to the read-only model. In Python, use
+`cv2.FaceDetectorYN.create(os.environ["YUNET_MODEL_PATH"], "", (width, height))`
+with the dimensions of the input image.
 
 Both Python and Node Playwright bindings use the system Chromium when given
 `CHROMIUM_PATH` as the executable path.
-In Node use `require("playwright")` with the supplied `NODE_PATH`.
+In Node use `require("playwright")` with the supplied `NODE_PATH`. The image
+targets headless use and omits desktop OpenGL drivers.
 
 Run the [offline smoke test](../examples/browser-office/smoke.sh) after
-building the runner. It opens Chromium from Python and Node, creates a
-presentation, renders a slide and packages a contact sheet and spreadsheet.
+building the runner. It opens Chromium from Python and Node, checks text in
+PDFs exported from slides and documents, runs YuNet on a synthetic image,
+renders charts and SVG, and packages a contact sheet and spreadsheet.
 
 ```sh
-docker compose --profile browser-office run --rm -T --no-deps runner-browser-office sh < examples/browser-office/smoke.sh
+docker build -t agent-plane-runner-base:local -f containers/runner-base/Dockerfile .
+docker build -t browser-office:local -f containers/runner-browser-office/Dockerfile .
+docker run --rm --network none -i browser-office:local sh < examples/browser-office/smoke.sh
 ```
 
 ## API

@@ -44,11 +44,13 @@ const temporary = (prefix: string) => Effect.acquireRelease(
 export const turnDirectories = Effect.fnUntraced(function*(allowShell: boolean) {
   const home = yield* temporary("agent-plane-");
   const cwd = allowShell ? yield* temporary("agent-work-") : home;
-  const env = allowShell ? {
-    CHROMIUM_PATH: process.env.CHROMIUM_PATH,
-    NODE_PATH: process.env.NODE_PATH,
-    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: process.env.PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD,
-  } : {};
+  const env: NodeJS.ProcessEnv = {};
+  if (allowShell) {
+    for (const key of ["CHROMIUM_PATH", "NODE_PATH", "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "EMF_PLUS_DISABLE", "YUNET_MODEL_PATH"]) {
+      const value = process.env[key];
+      if (value !== undefined) env[key] = value;
+    }
+  }
   const ca = yield* caEnvironment(home, process.env.NODE_EXTRA_CA_CERTS);
   return { home, cwd, env: { ...env, ...ca } };
 });
