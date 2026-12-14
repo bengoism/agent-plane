@@ -7,7 +7,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.ts",
+    "test": "node --test test/*.test.ts test/*.test.mjs",
     "run:local": "node src/runner/cli.ts",
     "smoke:codex": "node scripts/smoke-codex-mcp.ts",
     "dev": "node src/server/dev.ts",

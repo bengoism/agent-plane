@@ -1,5 +1,8 @@
 {
   "name": "worker-requests-test",
   "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "../../src/ui", "binding": "ASSETS", "run_worker_first": true, "html_handling": "none"
+  },
   "compatibility_flags": ["nodejs_compat"]
 }

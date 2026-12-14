@@ -1,3 +1,4 @@
+import { checkAssets } from "./ui-assets.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Effect } from "effect";
@@ -12,6 +13,10 @@ test("workerd validates request options and runner container lifecycle", { timeo
       })),
       worker => Effect.promise(() => worker.stop()),
     );
+    yield* Effect.tryPromise(() => checkAssets(async (path, authorization) => {
+      const response = await worker.fetch(path, { headers: authorization ? { authorization } : {} });
+      return new Response(await response.text(), { status: response.status, headers: Object.fromEntries(response.headers) });
+    }, "inspector"));
     const run = (end: string, budget = 300_000) => Effect.tryPromise(async () =>
       (await worker.fetch(`/?end=${end}&budget=${budget}`)).json());
     const closed = { status: 200, inactivity: 360_000, destroyed: 1, waits: 1, cancelled: false, outcome: "done" };
