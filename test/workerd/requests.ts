@@ -1,3 +1,4 @@
+import { exerciseContainer } from "./container.ts";
 import { Effect } from "effect";
 import { AnthropicManagedHarnessAdapter } from "../../src/runner/anthropic-managed-adapter.ts";
 import { workerDestination } from "../../src/worker/destination.ts";
@@ -18,7 +19,10 @@ const respond: typeof fetch = async (input, init) => {
 };
 
 export default {
-  async fetch() {
+  async fetch(request: Request) {
+    const params = new URL(request.url).searchParams;
+    const end = params.get("end");
+    if (end) return Response.json(await exerciseContainer(Number(params.get("budget")), end));
     const managed = new AnthropicManagedHarnessAdapter({
       apiKey: "test", agentId: "agent", environmentId: "env", fetch: respond,
     });
