@@ -33,6 +33,7 @@ export const RunContract = S.Struct({
   harness: S.Literals(["codex", "claude-sdk", "anthropic-managed"]),
   model: S.NonEmptyString,
   containerProfile: environmentSlug,
+  allowShell: S.optionalKey(S.Boolean),
   prompt: S.Trim.check(S.isMinLength(1)),
   budget,
   mcpServers: S.Array(serverSpec).check(S.makeFilter(list => new Set(list.map(s => s.name)).size === list.length)),

@@ -373,7 +373,8 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
         maxUsdNanos, traceBlobKey: project.slug + "/" + id + "/raw.ndjson.gz",
         startedAt: now, createdAt: now, durationMs: 0, lastSeq: 0, toolCalls: 0,
       };
-      const config = { runId: id, harness, model, containerProfile: profile, budget, prompt, mcpServers };
+      const config = { runId: id, harness, model, containerProfile: profile,
+        allowShell: environment.allowShell, budget, prompt, mcpServers };
       const job: Job = { run, environment, projectId: project.id, config, ...ready, trace: [], busy: true };
       if (closed) return yield* new UnavailableError({ message: "Shutting down" });
       yield* Effect.uninterruptible(store.create(run).pipe(Effect.tap(() => Effect.sync(() => {
@@ -411,7 +412,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
         runId: id, seq: next.lastSeq, ts: next.startedAt });
       if (job.expiry) yield* Fiber.interrupt(job.expiry);
       Object.assign(job, ready, { environment, run: next, secrets: [...new Set([...job.secrets, ...ready.secrets])] });
-      job.config = { ...config, budget: { ...config.budget, maxUsd: max / 1e9,
+      job.config = { ...config, allowShell: environment.allowShell, budget: { ...config.budget, maxUsd: max / 1e9,
         softWarnUsd: Math.min(config.budget.softWarnUsd, max / 1e9) },
         prompt: run.harness !== "anthropic-managed"
           ? config.prompt + "\n\nAssistant:\n" + (run.finalText ?? "") + "\n\nUser:\n" + text : text };

@@ -61,17 +61,32 @@ key and webhook secret when shown. Add per-project provider keys for billable
 runs or set optional `CODEX_API_KEY` and `ANTHROPIC_API_KEY` defaults in
 `.env` and run `docker compose up -d` again. See the [run API](architecture.md#run-api).
 
-## Optional development runner
+## Optional runners
 
-Uncomment the `RUNNER_ENVIRONMENTS` line in `.env` and start both services.
+The `dev` and `browser-office` profiles enable shell by default.
+Use only for [trusted projects](../SECURITY.md#shell-execution).
+For development, uncomment the `RUNNER_ENVIRONMENTS` line in `.env`.
 
 ```sh
 docker compose --profile dev up -d --build
 docker compose --profile dev ps
 ```
 
-Wait for `runner-dev` to become healthy before choosing `dev`. Include the
-profile on future starts and upgrades. The control plane rejects projects and
+For browser and office tools, use this mapping in `.env` and start the
+matching profile. To run both, append `,dev=http://runner-dev:8080` and
+include `--profile dev` too.
+
+```dotenv
+RUNNER_ENVIRONMENTS=minimal=http://runner-minimal:8080,browser-office=http://runner-browser-office:8080
+```
+
+```sh
+docker compose --profile browser-office up -d --build
+docker compose --profile browser-office ps
+```
+
+Wait for the selected runner to become healthy before choosing it in Projects.
+Include the profile on future starts and upgrades. The control plane rejects projects and
 runs with a missing runner mapping. See [runner environments](environments.md)
 for custom Dockerfiles, browser tools, API examples and upgrades.
 

@@ -97,8 +97,8 @@ jobs:
         run: |
           jq '.hyperdrive[0].id = env.HYPERDRIVE_ID | .r2_buckets[0].bucket_name = env.TRACES_BUCKET_NAME' \
             wrangler.jsonc > .wrangler.deploy.json
-      # Wrangler builds both Dockerfiles from the containers array before publishing.
-      - name: Build runner-base and runner-dev with Docker and deploy Worker
+      # Wrangler builds all three runner images from the containers array before publishing.
+      - name: Build minimal, dev and browser-office with Docker and deploy Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

@@ -33,3 +33,18 @@ test("0.177.3 telemetry uses per-request tiers, skips startup probe and deduplic
   assert.equal(usage.inputTokens, 472001);
   assert.equal(usage.costUsdNanos, 200000 * 8000 + 272001 * 16000);
 });
+
+test("SSE completion markers leave the matching usage record available for budget checks", () => {
+  const seen = new Set<string>();
+  const marker = (extra: Record<string, string>) => JSON.stringify({ resourceLogs: [{ scopeLogs: [{ logRecords: [{
+    observedTimeUnixNano: "1",
+    attributes: Object.entries({ "event.name": "codex.sse_event", "event.kind": "response.completed", ...extra })
+      .map(([key, stringValue]) => ({ key, value: { stringValue } })),
+  }] }] }] });
+  let usage = emptyUsage();
+  const read = (body: string) => readCounters(body, seen, delta => { usage = addUsage(astra, usage, delta); });
+  read(marker({}));
+  assert.throws(() => read(marker({ input_token_count: "100" })));
+  read(batch(100));
+  assert.equal(usage.inputTokens, 100);
+});

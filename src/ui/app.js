@@ -291,7 +291,8 @@ function editProject(environments, p) {
   profile.parentElement.className = "wide";
   for (const e of environments) {
     if (e.enabled && e.runnerAvailable) {
-      profile.append(new Option(e.slug + " · " + e.egressMode + " · " + e.resourceTier, e.slug));
+      const shell = e.allowShell ? "shell on" : "shell off";
+      profile.append(new Option([e.slug, shell, e.egressMode, e.resourceTier].join(" · "), e.slug));
     }
   }
   if (p && !Array.from(profile.options).some(o => o.value === p.defaultProfile)) {
@@ -410,7 +411,7 @@ async function projects() {
     const state = !e.enabled ? "disabled" : e.runnerAvailable ? "configured" : "no runner";
     catalog.append(group("panel project",
       group("heading", el("h2", e.name), status(state), button("Edit", () => editEnvironment(e))),
-      group("context", e.slug, "Image " + e.imageRef, e.resourceTier),
+      group("context", e.slug, "Image " + e.imageRef, e.resourceTier, status(e.allowShell ? "shell_on" : "shell_off")),
       metric("HTTPS access", e.egressMode === "restricted"
         ? ["Provider and turn MCP origins", ...e.allowedHosts].join("\n") : "Unrestricted")));
   }
@@ -425,6 +426,9 @@ function editEnvironment(e) {
   field("imageRef", "Image reference", e?.imageRef).required = true;
   field("resourceTier", "Resource tier", e?.resourceTier ?? "standard-1", "", ["standard-1", "standard-2", "standard-3"]);
   field("enabled", "Status", e?.enabled === false ? "Disabled" : "Enabled", "", ["Enabled", "Disabled"]);
+  const shell = field("allowShell", "Allow shell and file writes ", "on", "checkbox");
+  shell.checked = e?.allowShell ?? false;
+  form.append(el("small", "Trusted projects only. Shell commands run as the runner user and can access credentials."));
   const mode = field("egressMode", "HTTPS access", e?.egressMode ?? "restricted", "", ["restricted", "unrestricted"]);
   const hosts = field("allowedHosts", "Additional HTTPS hosts · one per line", e?.allowedHosts.join("\n"), "textarea");
   hosts.placeholder = "docs.example.org";
@@ -440,6 +444,7 @@ function editEnvironment(e) {
     event.preventDefault();
     const data = Object.fromEntries(new FormData(form));
     data.enabled = data.enabled === "Enabled";
+    data.allowShell = shell.checked;
     if (!hosts.disabled) data.allowedHosts = hosts.value.split("\n").map(v => v.trim()).filter(Boolean);
     if (e) {
       for (const key of Object.keys(data)) {

@@ -18,7 +18,7 @@ const hang = 'setInterval(() => {}, 1000);';
 const prefix = `#!/usr/bin/env node
 import {readFileSync, readdirSync, statSync} from "node:fs";
 const args = process.argv.join(" ");
-const config = readFileSync("config.toml","utf8");
+const config = readFileSync(process.env.CODEX_HOME + "/config.toml","utf8");
 const meter = config.match(/endpoint="([^"]+)"/)[1];
 const proxy = config.match(/url="([^"]+)"/)[1];
 const message = text => console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",id:"a",text}}));
@@ -65,6 +65,8 @@ test("no parent secrets in child env/argv/home, unique proxy per server and clea
   const event = events.find(e => e.type === "text");
   assert(event?.type === "text");
   const { home, args, env, ports, config: settings } = JSON.parse(event.text);
+  assert.match(args, /--sandbox read-only --disable shell_tool/);
+  assert.match(args, /model_reasoning_effort="low"/);
   assert(!JSON.stringify({args,env}).includes("[redacted]"));
   assert.equal(settings.match(/\[redacted\]/g).length, 3); // local URLs only
   assert(!settings.includes("127.0.0.1"));
@@ -233,3 +235,39 @@ test("the first stop wins when a deadline expires during budget cleanup", { time
   }).pipe(Effect.provide(TestClock.layer())));
   assert.equal(summary.outcome, "budget.exceeded");
 });
+
+for (const sandbox of ["workspace-write", "danger-full-access"] as const) {
+  test("Codex isolates shell output from private configuration and removes both directories in " + sandbox, async t => {
+    const { config, exe, events } = await fixture(t, `
+      import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+      const home = process.env.CODEX_HOME, cwd = process.cwd();
+      if (home !== process.env.HOME || home === cwd || readdirSync('.').length || process.env.RUNNER_SECRET ||
+          (statSync(home).mode & 0o777) !== 0o700 || (statSync(cwd).mode & 0o777) !== 0o700) process.exit(1);
+      mkdirSync("deps");
+      writeFileSync("deps/result", "ok");
+      symlinkSync(new URL(".", import.meta.url), "deps/link");
+      chmodSync("deps", 0o555);
+      message(JSON.stringify({args, home, cwd, config}));
+      ${complete}`);
+    const previous = process.env.RUNNER_SECRET;
+    process.env.RUNNER_SECRET = randomUUID();
+    t.after(() => {
+      if (previous === undefined) delete process.env.RUNNER_SECRET;
+      else process.env.RUNNER_SECRET = previous;
+    });
+    const summary = await Effect.runPromise(new CodexHarnessAdapter(exe, sandbox).run({
+      config: { ...config, allowShell: true }, apiKey: randomUUID(),
+    }, e => events.push(e)));
+    assert.equal(summary.outcome, "completed");
+    const event = events.find(e => e.type === "text");
+    assert(event?.type === "text");
+    const { args, home, cwd } = JSON.parse(event.text);
+    for (const flag of ["--sandbox " + sandbox, 'model_reasoning_effort="medium"', 'approval_policy="never"',
+      "--strict-config", "--ephemeral", "--skip-git-repo-check", "--disable multi_agent", "--disable plugins", "--disable apps"]) {
+      assert(args.includes(flag));
+    }
+    assert(!args.includes("shell_tool"));
+    assert(!event.text.includes("127.0.0.1") && !event.text.includes(config.mcpServers[0]!.bearerToken));
+    assert(!existsSync(home) && !existsSync(cwd));
+  });
+}

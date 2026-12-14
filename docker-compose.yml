@@ -89,6 +89,17 @@ services:
     environment:
       RUNNER_SECRET: ${RUNNER_SECRET:?set in .env}
 
+  runner-browser-office:
+    <<: *runner
+    profiles: ["browser-office"]
+    build:
+      context: .
+      dockerfile: containers/runner-browser-office/Dockerfile
+      additional_contexts:
+        agent-plane-runner-base:local: service:runner-minimal
+    environment:
+      RUNNER_SECRET: ${RUNNER_SECRET:?set in .env}
+
 networks:
   database:
     internal: true

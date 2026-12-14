@@ -32,6 +32,7 @@ export async function database() {
   assert.deepEqual((await db.query(`SELECT profile, enabled FROM agent_runs JOIN environments ON profile=slug`)).rows,
     [{ profile: "studio-heavy", enabled: false }]);
   await db.exec("DELETE FROM agent_runs WHERE trace_blob_key='legacy'");
+  await db.exec(await readFile("migrations/0005_environment_shell.sql", "utf8"));
   await db.exec("SET SESSION AUTHORIZATION backend");
   const transact: Transaction = work => Effect.tryPromise({
     try: () => db.transaction(tx => work(async (sql, params) => (await tx.query<Record<string, unknown>>(sql, params)).rows)),
@@ -91,7 +92,8 @@ test("Postgres directory, atomic cursor, usage, eval, cleanup and RLS under a no
   await assert.rejects(db.query("DELETE FROM environments"), /permission denied/);
   // Deliberately omit SQL project predicates. RLS must work independently.
   await db.exec("SET ROLE agent_plane_tenant");
-  assert.deepEqual((await db.query("SELECT slug FROM environments")).rows, [{ slug: "minimal" }]);
+  assert.deepEqual((await db.query("SELECT slug FROM environments ORDER BY slug")).rows,
+    [{ slug: "browser-office" }, { slug: "minimal" }]);
   await assert.rejects(db.query("UPDATE environments SET enabled=true"), /permission denied/);
   await assert.rejects(db.query("INSERT INTO environments DEFAULT VALUES"), /permission denied/);
   assert.equal((await db.query("SELECT * FROM projects")).rows.length, 0);

@@ -28,7 +28,8 @@
     "class_name": "RunnerContainer", "scheduling_policy": "durable_object",
     "images": {
       "minimal": { "dockerfile": "./containers/runner-base/Dockerfile", "build_context": "." },
-      "dev": { "dockerfile": "./containers/runner-dev/Dockerfile", "build_context": "." }
+      "dev": { "dockerfile": "./containers/runner-dev/Dockerfile", "build_context": "." },
+      "browser-office": { "dockerfile": "./containers/runner-browser-office/Dockerfile", "build_context": "." }
     }
   }]
 }
