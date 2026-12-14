@@ -47,13 +47,11 @@ does not report write TTL. One JSONL turn can contain several model requests.
    `response.completed` counters during execution. It deduplicates by
    `observedTimeUnixNano` and excludes the CLI startup probe (two input tokens,
    no output or cache). Each response is priced at its own input tier.
-2. At **272,000 total input tokens or fewer**, every request fits the lower
-   tier. The final JSONL `turn.completed` counters replace the running estimate.
-3. **Above 272,000**, the sum cannot identify each request's tier. Two
-   150,000-token requests both qualify for the lower rate. A single 300,000-token
-   request uses the higher rate throughout. A successful turn requires OTLP
-   totals matching JSONL input, output, cache reads and writes. Missing or
-   inconsistent counters fail verification.
+2. A valid JSONL `turn.completed` is required, but OTLP retains the per-request
+   costs of extra calls such as compaction, retries and helper requests.
+3. For ordinary input, cache reads, cache writes and output, the adapter adds
+   only the amount by which JSONL exceeds OTLP, using normal rates through
+   272,000 total turn input tokens and conservative long-context rates above that.
 
 ## Claude SDK and Managed Agents
 

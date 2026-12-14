@@ -101,6 +101,82 @@ test("redacts secrets, Bearer and base64 in text and errors", async t => {
   assert(events.some(e => e.type === "error"));
 });
 
+test("extra OTLP calls retain their individual tiers when a long turn completes", async t => {
+  const first = batch(200_000, "1", { cached: 199_000, writes: 800, output: 1000 });
+  const last = batch(1_020_790, "2", { cached: 947_411, writes: 71_716, output: 7869 });
+  const { config, run } = await fixture(t, `
+    await fetch(meter, { method: "POST", body: ${JSON.stringify(first)} });
+    console.log(JSON.stringify({type:"turn.completed",usage:{
+      input_tokens:1077218,cached_input_tokens:1026454,cache_write_input_tokens:49989,output_tokens:7703}}));
+    await fetch(meter, { method: "POST", body: ${JSON.stringify(last)} });`);
+  config.budget.maxUsd = 5;
+  const summary = await run();
+  assert.equal(summary.outcome, "completed");
+  assert.deepEqual(summary.usage, {
+    inputTokens: 1_220_790, cachedInputTokens: 1_146_411, cacheWriteInputTokens: 72_516, outputTokens: 8869,
+    costUsdNanos: 200 * 8000 + 199_000 * 400 + 800 * 10000 + 1000 * 40000
+      + 1663 * 16000 + 947_411 * 800 + 71_716 * 20000 + 7869 * 60000,
+  });
+});
+
+test("a missing final batch adds only the residual at the long-context rate", async t => {
+  const { config, run, events } = await fixture(t, `
+    await fetch(meter, { method: "POST", body: ${JSON.stringify(batch(272_000))} });
+    console.log(JSON.stringify({type:"turn.completed",usage:{
+      input_tokens:272100,cached_input_tokens:60,cache_write_input_tokens:10,output_tokens:3}}));`);
+  config.budget.maxUsd = 3;
+  const summary = await run();
+  assert.equal(summary.outcome, "completed");
+  assert.deepEqual(summary.usage, {
+    inputTokens: 272_100, cachedInputTokens: 60, cacheWriteInputTokens: 10, outputTokens: 3,
+    costUsdNanos: 272_000 * 8000 + 30 * 16000 + 60 * 800 + 10 * 20000 + 3 * 60000,
+  });
+  assert.deepEqual(events.filter(e => e.type === "usage").at(-1)?.usage, summary.usage);
+});
+
+test("a long turn without telemetry still enforces the final budget", async t => {
+  const { run } = await fixture(t, `
+    console.log(JSON.stringify({type:"turn.completed",usage:{
+      input_tokens:272001,cached_input_tokens:0,output_tokens:0}}));`);
+  const summary = await run();
+  assert.equal(summary.outcome, "budget.exceeded");
+  assert.equal(summary.usage.costUsdNanos, 272_001 * 16000);
+});
+
+test("late OTLP can exceed a small turn without counting the turn twice", async t => {
+  const { run } = await fixture(t, `
+    ${complete}
+    await fetch(meter, { method: "POST", body: ${JSON.stringify(batch(120, "1", { cached: 10, output: 2 }))} });`);
+  const summary = await run();
+  assert.equal(summary.outcome, "completed");
+  assert.equal(summary.usage.costUsdNanos, 110 * 8000 + 10 * 400 + 2 * 40000);
+});
+
+test("late cache reads cannot erase ordinary input or regress cumulative cost", async t => {
+  const { run, events } = await fixture(t, `
+    ${complete}
+    await fetch(meter, { method: "POST", body: ${JSON.stringify(batch(90, "1", { cached: 80, output: 1 }))} });`);
+  const summary = await run();
+  assert.equal(summary.outcome, "completed");
+  assert.deepEqual(summary.usage, {
+    inputTokens: 170, cachedInputTokens: 80, cacheWriteInputTokens: 0, outputTokens: 1,
+    costUsdNanos: 90 * 8000 + 80 * 400 + 40000,
+  });
+  assert.deepEqual(events.filter(e => e.type === "usage").map(e => e.usage.costUsdNanos), [764000, 792000]);
+});
+
+test("OTLP alone cannot complete a turn without valid JSONL usage", async t => {
+  for (const end of ["", "process.exit(1)", `console.log(JSON.stringify({type:"turn.completed",usage:{
+    input_tokens:100,cached_input_tokens:90,cache_write_input_tokens:11,output_tokens:0}}));`]) {
+    const { run } = await fixture(t, `
+      await fetch(meter, { method: "POST", body: ${JSON.stringify(batch(150))} });
+      ${end}`);
+    const summary = await run();
+    assert.equal(summary.outcome, "failed");
+    assert.equal(summary.usage.inputTokens, 150);
+  }
+});
+
 test("OTLP warning once, JSONL reconciliation and budget stop even if CLI ignores TERM", async t => {
   const { config, events, run } = await fixture(t, `
     process.on('SIGTERM', () => message('TERM'));
@@ -262,7 +338,7 @@ for (const sandbox of ["workspace-write", "danger-full-access"] as const) {
     const event = events.find(e => e.type === "text");
     assert(event?.type === "text");
     const { args, home, cwd } = JSON.parse(event.text);
-    for (const flag of ["--sandbox " + sandbox, 'model_reasoning_effort="medium"', 'approval_policy="never"',
+    for (const flag of ["--sandbox " + sandbox, 'model_reasoning_effort="high"', 'approval_policy="never"',
       "--strict-config", "--ephemeral", "--skip-git-repo-check", "--disable multi_agent", "--disable plugins", "--disable apps"]) {
       assert(args.includes(flag));
     }
