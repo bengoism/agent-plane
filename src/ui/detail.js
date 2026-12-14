@@ -11,6 +11,8 @@ const filters = new Map([
 ]);
 const tabs = ["Timeline", "Waterfall", "Raw"];
 const svg = tag => document.createElementNS("http://www.w3.org/2000/svg", tag);
+// One category per step drives the tag, the row accent and the time bar.
+const category = s => s.agent ? "agent" : s.words ? s.kind : s.tool || s.group ? "tool" : s.failed ? "error" : "warn";
 
 function track(steps, total, jump) {
   const lane = svg("svg");
@@ -24,7 +26,7 @@ function track(steps, total, jump) {
     rect.setAttribute("x", Math.min(1000 - width, s.start * scale));
     rect.setAttribute("width", width);
     rect.setAttribute("height", 8);
-    rect.setAttribute("class", s.failed ? "failed" : s.running ? "running" : s.agent ? "agent" : s.words ? "model" : "tool");
+    rect.setAttribute("class", s.failed ? "failed" : s.running ? "running" : category(s));
     const tooltip = svg("title");
     tooltip.textContent = clock(s.start) + " · " + s.title.slice(0, 100);
     rect.append(tooltip);
@@ -99,9 +101,9 @@ export async function detail({ main, signal, id }) {
   const rawCount = el("span", "", "muted");
   const follow = button("Follow live", () => window.scrollTo(0, document.documentElement.scrollHeight), "follow");
   follow.hidden = true;
-  main.replaceChildren(crumbs, group("titlebar", el("h1", title(run)), state, menu), meta,
-    el("p", [run.model, run.harness, run.profile].join(" · "), "meta2 mono"), notice,
-    strip, result, controls, filter, source, view, follow);
+  main.replaceChildren(group("head", crumbs, group("titlebar", el("h1", title(run)), state, menu), meta,
+    el("p", [run.model, run.harness, run.profile].join(" · "), "meta2 mono"), strip), notice,
+    result, group("board", controls, filter, source, view), follow);
 
   const panel = el("aside", "", "inspector"), backdrop = group("backdrop");
   const close = button("×", () => select(null));
@@ -148,6 +150,7 @@ export async function detail({ main, signal, id }) {
       content.replaceChildren();
     } else {
       caption.textContent = item.kind ?? (item.label ? "raw" : item.path ? "artifact" : "run");
+      caption.className = item.kind ? "tag c-" + (item.failed ? "error" : category(item)) : "tag";
       const next = inspect(item, run, model, jump);
       if (!content.firstChild?.isEqualNode(next)) content.replaceChildren(next);
     }
@@ -187,6 +190,7 @@ export async function detail({ main, signal, id }) {
     strip.append(axis(run.durationMs, [0, 1]));
     const text = error || (run.status === "completed" ? model.result : "");
     result.replaceChildren();
+    result.className = error ? "result bad" : "result";
     if (text) result.append(el("p", error ? "Stopped" : "Result", error ? "label err" : "label"),
       el("p", text, error ? "answer err" : "answer"));
     if (files.length) result.append(group("files mono", ...files.map((path, i) => {
@@ -274,9 +278,9 @@ export async function detail({ main, signal, id }) {
     if (selected === s.id) row.classList.add("sel");
     if (s.running) row.classList.add("run");
     if (s.failed && !s.group) row.classList.add("fail");
-    if (s.group || s.agent) row.classList.add("agent");
-    else if (s.tool) row.classList.add("cmd");
-    else if (s.words) row.classList.add(s.kind);
+    row.classList.add("c-" + category(s));
+    if (s.group) row.classList.add("grp");
+    else if (s.tool && !s.agent) row.classList.add("cmd");
     const name = el("span", "", "ttl");
     if (branch || (s.words && !waterfall)) {
       row.setAttribute("aria-expanded", expanded);
@@ -285,7 +289,7 @@ export async function detail({ main, signal, id }) {
     }
     name.append(s.title);
     if (s.group && s.failed) name.append(el("span", " · " + s.failed + " failed", "err"));
-    const type = el("span", s.kind, "k");
+    const type = el("span", s.kind, "k tag");
     const time = el("span", s.duration || (s.agent && s.end != null) ? dur(s.duration) : "", "d");
     if (s.words) time.title = "Estimated from the preceding event";
     const label = el("span", "", waterfall ? "wl" : "main");
@@ -296,7 +300,7 @@ export async function detail({ main, signal, id }) {
       const note = s.mcp ? "HTTP " + s.mcp.httpStatus + " · " + dur(s.mcp.durationMs) : s.note ?? "";
       const sub = el("span", "", s.group ? "sub mono" : "sub");
       const agentType = s.agentType !== s.title ? s.agentType : undefined;
-      sub.append(el("span", s.kind + (note ? " · " : ""), "k2"), [agentType, note].filter(Boolean).join(" · "));
+      sub.append([agentType, note].filter(Boolean).join(" · "));
       label.append(name, sub);
       const cost = el("span", s.cost || s.usage ? money(s.cost) : "", "c");
       if (s.usage) cost.title = "Observed subagent usage. Background counts may be partial.";
@@ -340,7 +344,8 @@ export async function detail({ main, signal, id }) {
         }
       }
       append(list, rows, 0);
-      if (tab === "Waterfall" && rows.length) list.append(group("legend", "Tool time", "Model time (estimated)", "Subagent"));
+      if (tab === "Waterfall" && rows.length) list.append(group("legend", ...[["tool", "Tool"], ["think", "Thinking (estimated)"],
+        ["reply", "Reply"], ["agent", "Subagent"], ["failed", "Failed"]].map(([cls, text]) => el("span", text, cls))));
     }
     if (!list.childElementCount) list.append(el("p", q || kind !== "All" ? "Nothing matches." :
       run.status === "running" ? "Waiting for events…" : "No events.", "empty"));
