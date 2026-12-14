@@ -15,6 +15,25 @@ export function webhookStart(minimal: string, secret: string) {
     env: { RUNNER_SECRET: secret, WEBHOOK_ONLY: "1" } };
 }
 
+// A run owns its container until the last frame, including any late traces.
+export function runResponse(response: Response, destroy: () => void) {
+  if (!response.ok || !response.body) {
+    destroy();
+    return response;
+  }
+  const reader = response.body.getReader();
+  // The reader closes on EOF, upstream failure and downstream cancellation.
+  void reader.closed.then(destroy, destroy);
+  return new Response(new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    cancel: reason => reader.cancel(reason),
+  }, { highWaterMark: 0 }), response);
+}
+
 export function egress(config: RunConfig, policy: RunnerPolicy) {
   const unrestricted = policy.egressMode === "unrestricted";
   const origins = [...new Set([config.harness === "codex" ? "https://api.openai.com" : "https://api.anthropic.com",

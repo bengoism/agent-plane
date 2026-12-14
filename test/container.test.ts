@@ -10,7 +10,7 @@ import { WebhookDispatcher } from "../src/server/dispatcher.ts";
 import { createContainerServer, relay } from "../src/runner/container-server.ts";
 import { selfHostConfig } from "../src/server/self-host.ts";
 import { Harness, runHarness, type HarnessAdapter } from "../src/runner/harness.ts";
-import { CloudflareContainerHarnessLayer, egress, permits, webhookStart, type ContainerBinding } from "../src/worker/container-harness.ts";
+import { CloudflareContainerHarnessLayer, egress, permits, runResponse, webhookStart, type ContainerBinding } from "../src/worker/container-harness.ts";
 
 const secret = crypto.randomUUID();
 const environment = { imageRef: "dev", egressMode: "restricted", resourceTier: "standard-2", allowedHosts: [] } as const;
@@ -40,6 +40,40 @@ async function setup(t: TestContext, run: HarnessAdapter["run"]) {
   const env = { RUNNER_SECRET: secret, RUNNER: binding("runner") };
   return { env, url, paths, server: app.server };
 }
+
+test("run responses stream each frame on demand and keep late traces through EOF", async () => {
+  const frames = ['{"type":"run.completed"}\n', '{"trace":{"id":1}}\n'];
+  let pulls = 0, destroyed = 0;
+  const source = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const frame = frames[pulls++];
+      if (frame) controller.enqueue(new TextEncoder().encode(frame));
+      else controller.close();
+    },
+  }, { highWaterMark: 0 });
+  const response = runResponse(new Response(source, {
+    status: 201, headers: { "content-type": "application/x-ndjson" },
+  }), () => { destroyed++; });
+  assert.equal(response.status, 201);
+  assert.equal(response.headers.get("content-type"), "application/x-ndjson");
+  const reader = response.body!.getReader();
+  for (const [index, frame] of frames.entries()) {
+    assert.equal(new TextDecoder().decode((await reader.read()).value), frame);
+    assert.equal(pulls, index + 1);
+    assert.equal(destroyed, 0);
+  }
+  assert((await reader.read()).done);
+  assert.equal(destroyed, 1);
+});
+
+test("run responses propagate cancellation before the first read and clean up once", async () => {
+  let reason: unknown, destroyed = 0;
+  const source = new ReadableStream<Uint8Array>({ cancel(value) { reason = value; } });
+  const response = runResponse(new Response(source), () => { destroyed++; });
+  await response.body!.cancel("stop");
+  assert.equal(reason, "stop");
+  assert.equal(destroyed, 1);
+});
 
 test("internal runner authenticates both POST routes and cancels a partially received launch", async t => {
   let launched = false;

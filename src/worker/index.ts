@@ -9,7 +9,7 @@ import { workerWebhooks } from "./destination.ts";
 import { createFetchHandler } from "../server/fetch.ts";
 import { PgStoreLayer } from "../storage/pg-store.ts";
 import { R2BlobStoreLayer } from "../storage/r2-store.ts";
-import { CloudflareContainerHarnessLayer, egress, permits, webhookStart, type Policy, type Bindings, type ContainerBinding } from "./container-harness.ts";
+import { CloudflareContainerHarnessLayer, egress, permits, runResponse, webhookStart, type Policy, type Bindings, type ContainerBinding } from "./container-harness.ts";
 
 interface Env extends Bindings {
   CONTROL: ContainerBinding;
@@ -107,6 +107,7 @@ export class RunnerContainer {
         // A separate named instance, isolated from every run. Only signed bytes
         // enter this container, never the webhook signing key or provider keys.
         if (!container.running) container.start(webhookStart(container.images.minimal!, this.env.RUNNER_SECRET));
+        await container.setInactivityTimeout(30_000);
       } else {
         const config = S.decodeUnknownSync(RunContract)(await request.clone().json());
         if (this.cancelled || container.running) return new Response(null, { status: 409 });
@@ -118,8 +119,8 @@ export class RunnerContainer {
         if (this.cancelled) return new Response(null, { status: 409 });
         container.start({ image: container.images[policy.imageRef]!, enableInternet: false, instance: policy.resourceTier,
           env: { RUNNER_SECRET: this.env.RUNNER_SECRET, NODE_EXTRA_CA_CERTS: "/etc/cloudflare/certs/cloudflare-containers-ca.crt" } });
+        await container.setInactivityTimeout(Math.min(Math.max(config.budget.timeoutMs + 60_000, 120_000), 6 * 3_600_000));
       }
-      await container.setInactivityTimeout(30000);
       const probe = Effect.tryPromise({
         try: async signal => {
           if (this.cancelled) throw new HarnessError();
@@ -129,11 +130,13 @@ export class RunnerContainer {
         },
         catch: () => new HarnessError(),
       });
-      await Effect.runPromise(probe.pipe(Effect.retry({ schedule: Schedule.spaced(250), times: 120,
-        while: () => !this.cancelled }), Effect.timeout(35000)));
+      await Effect.runPromise(probe.pipe(Effect.retry({ schedule: Schedule.spaced(250), times: 240,
+        while: () => !this.cancelled }), Effect.timeout(60_000)));
       if (this.cancelled) return new Response(null, { status: 409 });
       this.ready = true;
-      return await forward();
+      const response = await forward();
+      if (path === "/internal/webhook") return response;
+      return runResponse(response, () => this.state.waitUntil(container.destroy().catch(() => {})));
     } catch {
       if (path !== "/internal/webhook" && container.running) await container.destroy().catch(() => {});
       return new Response(null, { status: 502 });
