@@ -15,6 +15,9 @@ import { Harness, type HarnessAdapter, type RunContext, type Emit } from "../src
 import type { EventBody, NormalizedRunEvent } from "../src/contracts/index.ts";
 import { emptyUsage } from "../src/runner/meter.ts";
 import { AnthropicManagedHarnessAdapter } from "../src/runner/anthropic-managed-adapter.ts";
+import { ClaudeSdkHarnessLayer } from "../src/runner/claude-sdk-adapter.ts";
+import { createContainerServer } from "../src/runner/container-server.ts";
+import { HttpContainerHarnessLayer, runnerTransport } from "../src/runner/http-container-harness.ts";
 import { recover } from "../src/server/control-plane.ts";
 import { createControlServer } from "../src/server/http.ts";
 import { encryptionKey, randomSecret, seal } from "../src/storage/crypto.ts";
@@ -493,4 +496,46 @@ test("managed identity changes wait for active jobs and release idle resources u
   assert.deepEqual(released, ["hosted/vault", "hosted/vault"]);
   assert.deepEqual(await Effect.runPromise(f.store.handles()), []);
   assert.equal((await f.call(path + "/messages", f.alpha, { text: "again" })).status, 409);
+});
+
+test("SDK thread events and a safe API error cross the runner boundary, storage and SSE", async t => {
+  const { options, start, events, call } = await setup(t);
+  const secret = randomUUID();
+  const sdk = ClaudeSdkHarnessLayer(({ options }) => ({
+    async *[Symbol.asyncIterator]() {
+      const key = options.env!.ANTHROPIC_API_KEY;
+      yield { type: "assistant", message: { content: [{ type: "text", text: "Main reply" },
+        { type: "tool_use", id: "child", name: "Agent", input: { description: "Read " + key, subagent_type: "reader" } }] } };
+      yield { type: "assistant", parent_tool_use_id: "child", message: { id: "side", model: "claude-opus-5-5",
+        usage: { input_tokens: 1, output_tokens: 1 }, content: [{ type: "text", text: "Child reply" }] } };
+      yield { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "child" }] } };
+      yield { type: "assistant", is_api_error_message: true, api_error_status: 401, message: {
+        model: "<synthetic>", content: [{ type: "text", text: "API Error: 401 Invalid key " + key + " " + secret }] } };
+      throw new Error("Internal exception " + key);
+    },
+    close() {},
+  }));
+  const runner = createContainerServer(secret, { codex: options.adapters.codex!, "claude-sdk": sdk });
+  t.after(() => runner.close());
+  runner.server.listen(0, "127.0.0.1");
+  await once(runner.server, "listening");
+  const address = runner.server.address();
+  assert(address && typeof address !== "string");
+  options.adapters["claude-sdk"] = HttpContainerHarnessLayer("claude-sdk",
+    runnerTransport(secret, { dev: "http://127.0.0.1:" + address.port }));
+  const path = await start({ ...managed, harness: "claude-sdk" });
+  const stream = await events(path);
+  const run = await (await call(path)).json();
+  const message = "API Error: 401 Invalid key [redacted] [redacted]";
+  assert.equal(run.status, "failed");
+  assert.equal(run.errorMessage, message);
+  assert.equal(run.finalText, "Main reply");
+  assert.equal(run.usage.costUsdNanos, 24000);
+  assert.deepEqual(stream.flatMap(e => e.type === "error" ? [e.message] : []), [message]);
+  assert(stream.some(e => e.type === "text" && e.parentCallId === "child" && e.text === "Child reply"));
+  assert(stream.some(e => e.type === "subagent.started" && e.description === "Read [redacted]" && e.subagentType === "reader"));
+  assert(stream.some(e => e.type === "subagent.completed" && e.usage?.costUsdNanos === 24000 && e.durationMs != null));
+  for (const value of [secret, options.platform!.anthropicApiKey!, "Internal exception"]) {
+    assert(!JSON.stringify([run, stream]).includes(value));
+  }
 });

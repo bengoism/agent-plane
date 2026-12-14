@@ -45,7 +45,7 @@ function cumulative(base: Usage, turn: Usage): Usage {
 }
 
 function sanitize(event: EventBody, secrets: string[]) {
-  const fields = ["tool", "server", "callId", "path", "message", "text", "payload", "method"];
+  const fields = ["tool", "server", "callId", "parentCallId", "description", "subagentType", "path", "message", "text", "payload", "method"];
   return Object.fromEntries(Object.entries(event).map(([k, v]) =>
     [k, fields.includes(k) && typeof v === "string" ? mask(v, secrets) : v])) as EventBody;
 }
@@ -225,7 +225,9 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
         case "run.completed": return;
         case "error": run.errorMessage = mask(event.message, secrets); return;
         case "tool.started": run.toolCalls++; break;
-        case "text": run.finalText = mask(event.text, secrets); break;
+        case "text":
+          if (event.parentCallId === undefined) run.finalText = mask(event.text, secrets);
+          break;
       }
       append(sanitize(event, secrets));
     }

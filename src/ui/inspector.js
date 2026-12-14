@@ -19,6 +19,15 @@ function block(label, value) {
   return group("", heading, el("pre", text));
 }
 
+export function threadDetails(s) {
+  const name = s.agentType && s.agentType !== s.title ? s.title + " · " + s.agentType : s.title;
+  const stats = [dur(s.duration)];
+  if (s.usage) {
+    stats.push(money(s.usage.costUsdNanos), tok(s.usage.inputTokens) + " in", tok(s.usage.outputTokens) + " out");
+  }
+  return [name, stats.join(" · ")];
+}
+
 function details(body, run, model, jump) {
   const { usage, tools, threads, cache } = model;
   const cost = usage.costUsdNanos, limit = run.maxUsdNanos;
@@ -29,8 +38,12 @@ function details(body, run, model, jump) {
       ["Cache writes", tok(usage.cacheWriteInputTokens)], ["Output tokens", tok(usage.outputTokens)],
     ]), el("h3", "Threads"), table([
       ["Main agent", dur(run.durationMs)],
-      ...threads.map(s => [button(s.title, () => jump(s.id)), dur(s.duration) + (s.cost != null ? " · " + money(s.cost) : "")]),
+      ...threads.map(s => {
+        const [name, stats] = threadDetails(s);
+        return [button(name, () => jump(s.id)), stats];
+      }),
     ]));
+  if (threads.some(s => s.usage)) body.append(el("p", "Thread costs use observed tokens. Background counts may be partial.", "imeta"));
   if (tools.size) {
     const rows = [...tools].sort((a, b) => b[1].duration - a[1].duration);
     body.append(el("h3", "Tools"), table(rows.map(([name, stats]) => [

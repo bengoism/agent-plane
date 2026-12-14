@@ -31,6 +31,7 @@ test("SDK bills repeated assistant IDs once and includes mixed-model subagents, 
     home = options.cwd!;
     url = (options.mcpServers!.books as { url: string }).url;
     assert.equal(options.maxBudgetUsd, 1);
+    assert.equal(options.forwardSubagentText, true);
     assert.deepEqual(options.tools, ["Agent"]);
     assert.deepEqual(options.allowedTools, ["Agent", "mcp__books"]);
     assert.equal(options.permissionMode, "dontAsk");
@@ -151,7 +152,7 @@ async function replay(frames: unknown[], maxUsd = 1, model = config.model) {
     close() {},
   });
   const budget = { ...config.budget, maxUsd };
-  const summary = await Effect.runPromise(runHarness({ config: { ...config, model, budget, mcpServers: [] } },
+  const summary = await Effect.runPromise(runHarness({ config: { ...config, model, budget, mcpServers: [] }, secrets: [token] },
     e => events.push(e)).pipe(Effect.provide(ClaudeSdkHarnessLayer(query))));
   return { summary, events };
 }
@@ -194,8 +195,9 @@ test("SDK isolates subagent text, tracks nested tools and reconciles task and co
     } },
   ]);
   assert.equal(summary.outcome, "completed");
-  assert.deepEqual(events.flatMap(e => e.type === "text" ? [e.text] : []), ["done"]);
-  assert.doesNotMatch(JSON.stringify(events), /internal/);
+  assert.deepEqual(events.flatMap(e => e.type === "text" && !e.parentCallId ? [e.text] : []), ["done"]);
+  assert.deepEqual(events.flatMap(e => "text" in e && e.parentCallId ? [[e.type, e.parentCallId, e.text]] : []),
+    [["thought", "one", "internal plan"], ["text", "one", "internal answer"]]);
   assert.deepEqual(events.flatMap(e => "callId" in e ? [[e.type, e.callId, e.tool]] : []), [
     ["tool.started", "one", "Agent"], ["subagent.started", "one", "Agent"], ["tool.started", "two", "Read"],
     ["tool.completed", "two", "Read"], ["tool.completed", "one", "Agent"], ["subagent.completed", "one", "Agent"],
@@ -214,7 +216,7 @@ test("SDK late subagent text leaves the main answer intact and main-only usage r
     { type: "result", subtype: "success", result: "done", usage },
   ]);
   assert.equal(summary.outcome, "completed");
-  assert.deepEqual(events.flatMap(e => e.type === "text" ? [e.text] : []), ["done"]);
+  assert.deepEqual(events.flatMap(e => e.type === "text" && !e.parentCallId ? [e.text] : []), ["done"]);
   assert.equal(summary.usage.costUsdNanos, 200000);
 });
 
@@ -272,4 +274,124 @@ test("SDK rejects unknown models, invalid counters and helper models as the run 
   for (const model of ["claude-haiku-4-5", "claude-opus-5-5-20260401"]) {
     await assert.rejects(replay([result], 1, model), { _tag: "ValidationError" });
   }
+});
+
+test("SDK scopes parallel and nested agents, prices each request once and preserves the run ceiling", async () => {
+  const agent = (id: string, name: string) => ({ type: "tool_use", id, name,
+    input: { description: "Review " + token, subagent_type: "reader " + token + " more".repeat(50) } });
+  const finish = (id: string, is_error = false) => ({ type: "user", message: { content: [
+    { type: "tool_result", tool_use_id: id, is_error },
+  ] } });
+  const frames = [
+    { type: "assistant", message: { id: "main", usage, content: [agent("one", "Agent"), agent("other", "Task")] } },
+    child,
+    { type: "assistant", parent_tool_use_id: "other", message: {
+      id: "other-msg", model: "claude-sonnet-5-5", usage, content: [agent("nested", "Agent")] } },
+    { ...child, message: { ...child.message, content: [] } },
+    { ...answer, parent_tool_use_id: "nested" },
+    finish("two"), finish("nested", true), finish("other"), finish("one"),
+    { type: "result", subtype: "success", result: "done", usage },
+  ];
+  const { summary, events } = await replay(frames, 0.000198);
+  assert.equal(summary.outcome, "completed");
+  assert.deepEqual(summary.usage, { inputTokens: 34, outputTokens: 9, cachedInputTokens: 4,
+    cacheWriteInputTokens: 3, costUsdNanos: 197900 });
+  assert.equal(events.filter(e => e.type === "budget.warning").length, 1);
+  assert(!JSON.stringify(events).includes(token));
+  const starts = events.filter(e => e.type === "subagent.started");
+  assert.deepEqual(starts.map(e => [e.callId, e.parentCallId]), [
+    ["one", undefined], ["other", undefined], ["nested", "other"],
+  ]);
+  for (const e of starts) {
+    assert.equal(e.description, "Review [redacted]");
+    assert.match(e.subagentType!, /^reader \[redacted\]/);
+    assert.equal(e.subagentType!.length, 200);
+  }
+  const ends = events.filter(e => e.type === "subagent.completed");
+  assert.deepEqual(ends.map(e => [e.callId, e.parentCallId, e.ok, e.usage?.costUsdNanos]), [
+    ["nested", "other", false, 28000], ["other", undefined, true, 50000], ["one", undefined, true, 19900],
+  ]);
+  assert.deepEqual(ends.at(-1)?.usage, { inputTokens: 12, outputTokens: 2, cachedInputTokens: 4,
+    cacheWriteInputTokens: 3, costUsdNanos: 19900 });
+  for (const e of events) {
+    if (e.type !== "tool.completed") continue;
+    assert(Number.isInteger(e.durationMs) && e.durationMs! >= 0);
+    if (e.callId === "two") assert.equal(e.parentCallId, "one");
+    else assert.equal(e.durationMs, ends.find(a => a.callId === e.callId)?.durationMs);
+  }
+  assert.deepEqual(events.flatMap(e => e.type === "tool.started" && e.parentCallId ? [e.parentCallId] : []),
+    ["one", "other"]);
+  assert.deepEqual(events.flatMap(e => e.type === "text" && !e.parentCallId ? [e.text] : []), ["done"]);
+  assert.equal((await replay(frames, 0.0001979)).summary.outcome, "budget.exceeded");
+});
+
+const synthetic = { type: "assistant", is_api_error_message: true, api_error_status: 400,
+  message: { model: "<synthetic>", usage: { input_tokens: 0, output_tokens: 0 },
+    content: [{ type: "text", text: "API Error: 400 You have reached your specified API usage limits " + token +
+      "\n    at internalFunction (private.ts:1)" }] } };
+
+test("SDK keeps masked provider failures out of replies and never prices synthetic diagnostics", async () => {
+  for (const tail of [[], [{ type: "result", subtype: "success", is_error: true, usage }]]) {
+    const { events, summary } = await replay([assistant, synthetic, ...tail]);
+    assert.equal(summary.outcome, "failed");
+    assert.equal(summary.usage.costUsdNanos, 100000);
+    assert.deepEqual(events.flatMap(e => e.type === "error" ? [e.message] : []),
+      ["API Error: 400 You have reached your specified API usage limits [redacted]"]);
+    assert(!events.some(e => e.type === "text"));
+    assert(!JSON.stringify(events).includes(token));
+  }
+  const json = JSON.stringify({ error: { message: "Too many requests " + token + " retry".repeat(100) }, debug: "hidden" });
+  const { events } = await replay([{ ...synthetic, api_error_status: 429,
+    message: { ...synthetic.message, content: "API Error: 429 " + json } }]);
+  const message = events.find(e => e.type === "error")!.message;
+  assert.match(message, /^API Error: 429 Too many requests \[redacted\]/);
+  assert.equal(message.length, 300);
+  const retry = await replay([synthetic, answer, result]);
+  assert.equal(retry.summary.outcome, "completed");
+  assert(!retry.events.some(e => e.type === "error"));
+  assert.equal((await replay([{ ...synthetic, message: { ...synthetic.message, usage } }, result])).summary.outcome, "failed");
+});
+
+test("SDK times background agents through notification and uses final foreground counters for display only", async () => {
+  const toolResult = { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "one" }] } };
+  const launch = { ...toolResult, tool_use_result: { status: "async_launched", isAsync: true, agentId: "task" } };
+  const notification = { type: "system", subtype: "task_notification", tool_use_id: "one", status: "failed" };
+  const end = { type: "result", subtype: "success", usage };
+  const { events, summary } = await replay([assistant, launch, end, child, notification, notification, end]);
+  assert.equal(summary.outcome, "completed");
+  assert.equal(summary.usage.costUsdNanos, 119900);
+  const tool = events.find(e => e.type === "tool.completed");
+  const thread = events.find(e => e.type === "subagent.completed");
+  assert(tool && thread && thread.durationMs! >= tool.durationMs!);
+  assert(tool.ok && !thread.ok);
+  assert.equal(thread.usage?.costUsdNanos, 19900);
+  assert.equal(events.filter(e => e.type === "subagent.completed").length, 1);
+  assert(thread.seq > events.find(e => e.type === "text")!.seq);
+
+  const byTask = { type: "system", subtype: "task_notification", task_id: "task", status: "completed" };
+  const partial = { ...child, message: { ...child.message, model: config.model, usage, content: [] } };
+  const snapshot = { ...end, modelUsage: { [config.model]: {
+    inputTokens: 20, outputTokens: 6, cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
+  } } };
+  const eof = await replay([assistant, launch, snapshot, partial, byTask], 0.000201);
+  assert.equal(eof.summary.outcome, "completed");
+  assert.equal(eof.summary.usage.costUsdNanos, 200000);
+  assert(eof.events.some(e => e.type === "subagent.completed" && e.ok && e.usage?.costUsdNanos === 100000));
+
+  const direct = { ...toolResult, tool_use_result: { status: "completed", resolvedModel: child.message.model,
+    usage: { ...child.message.usage, output_tokens: 50 } } };
+  const foreground = await replay([assistant, child, direct, end]);
+  assert.equal(foreground.events.find(e => e.type === "subagent.completed")?.usage?.costUsdNanos, 259900);
+  assert.equal(foreground.summary.usage.costUsdNanos, 119900);
+});
+
+test("SDK metadata and diagnostics remain valid Unicode at the truncation boundary", async () => {
+  const description = "a".repeat(199) + "📚";
+  const text = "API Error: 400 ".padEnd(299, "a") + "📚";
+  const { events } = await replay([
+    { type: "assistant", message: { content: [{ type: "tool_use", id: "one", name: "Agent", input: { description } }] } },
+    { ...synthetic, message: { ...synthetic.message, content: text } },
+  ]);
+  assert(events.find(e => e.type === "subagent.started")?.description?.isWellFormed());
+  assert(events.find(e => e.type === "error")?.message.isWellFormed());
 });

@@ -253,3 +253,18 @@ test("cancellation during durable registration transfers cleanup ownership exact
     ]);
   }
 });
+
+test("Managed thread IDs scope messages, thinking and both ends of a tool call", async () => {
+  const thread = { session_thread_id: "side" };
+  const { run, events } = fixture(c => c.path.includes("events?") ? { data: [message,
+    { id: "t", type: "session.thread_created", ...thread },
+    { id: "a", type: "agent.thinking", ...thread },
+    { id: "b", type: "agent.tool_use", ...thread, name: "inspect" },
+    { id: "c", type: "agent.tool_result", tool_use_id: "b" },
+    { id: "d", type: "agent.message", ...thread, content: [{ type: "text", text: "side answer" }] },
+    { id: "e", type: "session.thread_status_idle", ...thread }, idle,
+  ] } : undefined);
+  assert.equal((await run()).outcome, "completed");
+  assert.deepEqual(events.flatMap(e => "parentCallId" in e && e.parentCallId === "side" ? [e.type] : []),
+    ["thought", "tool.started", "tool.completed", "text"]);
+});

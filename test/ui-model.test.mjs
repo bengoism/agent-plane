@@ -3,6 +3,7 @@ import { decodeTrace } from "../src/ui/trace.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { clock, dur, money, pct, tok } from "../src/ui/format.js";
+import { threadDetails } from "../src/ui/inspector.js";
 import { build } from "../src/ui/model.js";
 
 const usage = costUsdNanos => ({ costUsdNanos, inputTokens: 200, cachedInputTokens: 190, cacheWriteInputTokens: 6, outputTokens: 40 });
@@ -61,18 +62,53 @@ test("groups a long sequence mechanically and breaks on words and family changes
   assert.equal(rows[3].running, true);
 });
 
-test("coalesces agent wrappers, bounds legacy threads and prefers an explicit parent", () => {
+test("coalesces legacy agent wrappers and bounds inferred children to their time window", () => {
   const events = frames({ type: "tool.started", tool: "Agent", callId: "a", payload: '{"description":"Review files"}' },
-    agent("a"), command("1", "ls"), done("1"), { ...agent("b"), parentCallId: null },
-    { ...command("2", "pwd"), parentCallId: "a" }, done("2"), command("3", "date"), done("3"),
-    agent("b", "completed"), { ...done("a"), tool: "Agent", payload: '[{"type":"text","text":"Done"}]' },
+    agent("a"), command("1", "ls"), done("1"),
+    { ...done("a"), tool: "Agent", payload: '[{"type":"text","text":"Done"}]' },
     agent("a", "completed"), command("4", "whoami"));
   const { rows, count, threads } = build(run, events);
-  assert.equal(count, 4);
-  assert.deepEqual(rows.map(s => s.title), ["Review files", "Agent", "whoami"]);
+  assert.equal(count, 2);
+  assert.deepEqual(rows.map(s => s.title), ["Review files", "whoami"]);
   assert.equal(threads[0].note, "Done");
   assert.equal(threads[0].cost, undefined);
-  assert.deepEqual(threads.map(t => t.children.map(c => c.title)), [["ls", "pwd"], ["date"]]);
+  assert.deepEqual(threads[0].children.map(c => c.title), ["ls"]);
+  assert.deepEqual(threadDetails(threads[0]), ["Review files", "2s"]);
+});
+
+test("parallel Waterfall rows keep exact children, thread usage and main replies across turns", () => {
+  const events = frames(agent("a"), command("old", "ls"), agent("a", "completed"),
+    { type: "run.completed", durationMs: 2000, usage: usage(0) }, start,
+    { type: "tool.started", tool: "Agent", callId: "a" },
+    { ...agent("a"), description: "Review files", subagentType: "reader" },
+    { type: "tool.started", tool: "Task", callId: "b" }, agent("b"),
+    { ...command("2", "pwd"), parentCallId: "a" }, done("2"),
+    { ...agent("nested"), parentCallId: "a" },
+    { type: "thought", text: "Check", parentCallId: "nested" },
+    { type: "text", text: "Main" }, { type: "text", text: "Side", parentCallId: "b" },
+    { ...agent("nested", "completed"), parentCallId: "a", ok: false },
+    { ...agent("a", "completed"), usage: usage(123000000), durationMs: 4650 },
+    { ...agent("b", "completed"), usage: usage(0), durationMs: 4800 },
+    { type: "text", text: "Unmatched", parentCallId: "missing" });
+  const { rows, threads: [old, a, b, nested], result, failures } = build(run, events);
+  assert.deepEqual(old.children.map(s => s.title), ["ls"]);
+  assert.deepEqual(rows.filter(s => s.agent), [old, a, b]);
+  assert(a.start < b.start && a.start + a.duration > b.start);
+  assert.deepEqual(a.children.map(s => s.title), ["pwd", "Agent"]);
+  assert.deepEqual(b.children.map(s => s.title), ["Side"]);
+  assert.equal(nested.children[0].title, "Check");
+  assert.deepEqual(failures, [nested]);
+  assert.equal(a.cost, 123000000);
+  assert.deepEqual(threadDetails(a), ["Review files · reader", "4.7s · $0.12 · 200 in · 40 out"]);
+  assert.deepEqual(threadDetails(b), ["Task", "4.8s · $0.00 · 200 in · 40 out"]);
+  assert.equal(result, "Main");
+});
+
+test("Run Detail uses the masked provider message during replay and after persistence", () => {
+  const message = "API Error: 400 You have reached your specified API usage limits [redacted]";
+  const events = frames(agent("a"), { type: "error", message });
+  assert.equal(build(run, events).error, message);
+  assert.equal(build({ ...run, status: "failed", errorMessage: message }, []).error, message);
 });
 
 test("keeps live snapshots current across historical completions and reused IDs", () => {
@@ -104,10 +140,20 @@ test("reads every gzip member of a resumed run and rejects a truncated last turn
 });
 
 test("uses a safe label for empty tool names and honors the agent frame's explicit parent", () => {
-  const events = frames(agent("a"), { ...agent("b"), parentCallId: null },
-    { type: "tool.started", tool: "", callId: "blank" },
+  const events = frames(agent("a"), agent("b"),
+    { type: "tool.started", tool: "", callId: "blank", parentCallId: "b" },
     { type: "tool.started", tool: "Agent", callId: "c" }, { ...agent("c"), parentCallId: "a" });
   const { rows, threads } = build(run, events);
   assert.equal(threads[1].children[0].title, "Tool");
   assert.equal(threads[2].parent, rows[0].id);
+});
+
+test("a background launch does not end the subagent Waterfall bar", () => {
+  const launch = [{ ...agent("a"), description: "Review" }, { ...done("a"), durationMs: 20 }];
+  assert(build(run, frames(...launch)).threads[0].running);
+  const { threads } = build(run, frames(...launch, { type: "text", text: "Done", parentCallId: "a" },
+    { ...agent("a", "completed"), durationMs: 1500, ok: true }));
+  assert.equal(threads[0].note, "Done");
+  assert.equal(threads[0].duration, 1500);
+  assert.equal(threads[0].end, 2000);
 });
