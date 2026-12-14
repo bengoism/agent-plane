@@ -1,5 +1,10 @@
 import { exerciseContainer } from "./container.ts";
-import { Effect } from "effect";
+import type { Fetcher } from "@cloudflare/workers-types";
+import { createFetchHandler } from "../../src/server/fetch.ts";
+import { WebhookDispatcher } from "../../src/server/dispatcher.ts";
+import { ControlPlaneStore, TraceBlobStore } from "../../src/storage/index.ts";
+import { encryptionKey } from "../../src/storage/crypto.ts";
+import { Effect, Layer } from "effect";
 import { AnthropicManagedHarnessAdapter } from "../../src/runner/anthropic-managed-adapter.ts";
 import { workerDestination } from "../../src/worker/destination.ts";
 
@@ -19,7 +24,28 @@ const respond: typeof fetch = async (input, init) => {
 };
 
 export default {
-  async fetch(request: Request) {
+  async fetch(request: Request, env: { ASSETS: Fetcher }) {
+    if (new URL(request.url).pathname.startsWith("/ui")) {
+      // Only startup recovery needs storage for static requests.
+      const unused = () => Effect.die("Unexpected service call");
+      const storage = Layer.merge(Layer.succeed(ControlPlaneStore, {
+        handles: () => Effect.succeed([]), list: () => Effect.succeed([]),
+        environments: unused, createEnvironment: unused, patchEnvironment: unused, projects: unused, saveProject: unused,
+        saveHandle: unused, removeHandle: unused, create: unused, get: unused, append: unused, events: unused,
+      }), Layer.succeed(TraceBlobStore, { get: unused, put: unused }));
+      const webhooks = Layer.succeed(WebhookDispatcher, { destination: unused, deliver: unused });
+      return Effect.runPromise(Effect.scoped(Effect.gen(function*() {
+        const key = yield* encryptionKey("00".repeat(32));
+        const app = yield* Effect.acquireRelease(Effect.tryPromise(() => createFetchHandler({
+          encryptionKey: key, adapters: {}, adminToken: "inspector",
+        }, storage, webhooks, async name => {
+          const asset = await env.ASSETS.fetch("https://assets/" + name);
+          if (!asset.ok) throw new Error("Missing test asset");
+          return asset.text();
+        })), value => value.dispose);
+        return yield* Effect.tryPromise(() => app.fetch(request));
+      })));
+    }
     const params = new URL(request.url).searchParams;
     const end = params.get("end");
     if (end) return Response.json(await exerciseContainer(Number(params.get("budget")), end));

@@ -122,7 +122,8 @@ function inspector(req: Request, options: Options, loopback: boolean) {
   return options.localInspector && !auth && loopback;
 }
 
-export type AssetLoader = (name: "index.html" | "app.js" | "style.css") => Promise<string>;
+const uiAssets = ["style.css", "app.js", "dom.js", "format.js", "model.js", "runs.js", "detail.js", "inspector.js", "projects.js", "trace.js"] as const;
+export type AssetLoader = (name: "index.html" | typeof uiAssets[number]) => Promise<string>;
 
 export async function createFetchHandler(options: Options,
   storage: Layer.Layer<ControlPlaneStore | TraceBlobStore, StorageError>,
@@ -181,13 +182,13 @@ export async function createFetchHandler(options: Options,
       return json(creating ? 201 : 200, yield* projectRequest(options, plane.saveProject, req.method, pathname, input));
     }
     if (get && ui) {
-      const file = pathname === "/ui/app.js" ? "app.js" : pathname === "/ui/style.css" ? "style.css" :
-        /^\/ui(?:\/projects)?\/?$|^\/ui\/(runs|evals)\/[\w-]+$/.test(pathname) ? "index.html" : null;
+      const file = uiAssets.find(name => pathname === "/ui/" + name) ??
+        (/^\/ui(?:\/projects)?\/?$|^\/ui\/(runs|evals)\/[\w-]+$/.test(pathname) ? "index.html" : null);
       if (!file) return yield* new NotFoundError();
       const content = yield* Effect.tryPromise({
         try: () => asset(file), catch: () => new StorageError(),
       });
-      const mime = file === "app.js" ? "text/javascript" : file === "style.css" ? "text/css" : "text/html";
+      const mime = file.endsWith(".js") ? "application/javascript" : file === "style.css" ? "text/css" : "text/html";
       return new Response(content, { headers: { "content-type": mime + "; charset=utf-8" } });
     }
 

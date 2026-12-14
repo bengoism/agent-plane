@@ -1,3 +1,4 @@
+import { checkAssets } from "./ui-assets.ts";
 import { Effect, Layer } from "effect";
 import { HarnessError, StorageError } from "../src/errors.ts";
 import { ControlPlaneStore, TraceBlobStore } from "../src/storage/index.ts";
@@ -207,6 +208,11 @@ test("admin index, project filters and eval comparison include both harnesses", 
   assert.equal((await (await call("/v1/admin/runs?project=beta", admin)).json()).runs.length, 1);
   const filtered = await call("/v1/runs?status=completed&harness=codex&evalGroupId=pair&limit=1");
   assert.equal((await filtered.json()).runs[0].harness, "codex");
+});
+
+test("self-host serves only authenticated inspector assets under strict CSP", async t => {
+  const { base, admin } = await setup(t);
+  await checkAssets((path, authorization) => fetch(base + path, { headers: authorization ? { authorization } : {} }), admin);
 });
 
 test("loopback inspector rejects foreign origins, project credentials and cross-site POST", async t => {
