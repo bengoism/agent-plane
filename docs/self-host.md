@@ -72,7 +72,8 @@ docker compose --profile dev up -d --build
 docker compose --profile dev ps
 ```
 
-For browser and office tools, use this mapping in `.env` and start the
+For [browser, document, chart and graphics tools](environments.md#browser-and-office-tools),
+use this mapping in `.env` and start the
 matching profile. To run both, append `,dev=http://runner-dev:8080` and
 include `--profile dev` too.
 

@@ -43,7 +43,7 @@ export const execute = Effect.fnUntraced(function*(
           const child = spawn(executable, args, {
             cwd, detached: true,
             env: { ...env, PATH: process.env.PATH, CODEX_API_KEY: apiKey ?? process.env.CODEX_API_KEY,
-              SSL_CERT_FILE: process.env.NODE_EXTRA_CA_CERTS, HOME: home, CODEX_HOME: home, OTEL_BLRP_SCHEDULE_DELAY: "50" },
+              HOME: home, CODEX_HOME: home, OTEL_BLRP_SCHEDULE_DELAY: "50" },
             stdio: ["pipe", "pipe", "ignore"],
           });
           child.on("error", fail);

@@ -8,8 +8,8 @@ Changes affect new runs and follow-up turns. A running turn keeps its initial po
 | Slug | Image | Initial tier | HTTPS | Shell |
 | --- | --- | --- | --- | --- |
 | `minimal` | [runner-base](../containers/runner-base/Dockerfile) with Node, CA certificates, Codex CLI and Claude Agent SDK | standard-1 | restricted | off |
-| `dev` | [runner-dev](../containers/runner-dev/Dockerfile) adds Git, Python 3, uv, curl, jq and ripgrep | standard-2 | restricted | on |
-| `browser-office` | [runner-browser-office](../containers/runner-browser-office/Dockerfile) adds the dev tools, Chromium, Playwright, LibreOffice, Poppler and fonts | standard-3 | restricted | on |
+| `dev` | [runner-dev](../containers/runner-dev/Dockerfile) adds Git, Python 3, uv, curl, jq, ripgrep, unzip, zip and file | standard-2 | restricted | on |
+| `browser-office` | [runner-browser-office](../containers/runner-browser-office/Dockerfile) includes the dev tools plus [browser, office and graphics tools](#browser-and-office-tools) | standard-3 | restricted | on |
 
 ## Shell access
 
@@ -60,6 +60,14 @@ Both modes keep direct Internet access off and use
 The handler checks each request and returns redirects to the client for a
 fresh decision. A wider policy can expose run data to additional destinations.
 
+For HTTPS interception, set `NODE_EXTRA_CA_CERTS` to a readable PEM file
+on the runner. Cloudflare supplies this setting automatically. Codex and
+Claude SDK keep the extra roots for Node and combine them with
+`/etc/ssl/certs/ca-certificates.crt` when present. Each turn sets
+`SSL_CERT_FILE`, `CURL_CA_BUNDLE` and `REQUESTS_CA_BUNDLE` to the same
+private file in its temporary home. If the extra file is missing, unreadable
+or a symbolic link, the tools keep their default trust settings.
+
 ## Bring your own Dockerfile in five lines
 
 **Only use operator-built images on a trusted, single-tenant self-hosted
@@ -108,15 +116,21 @@ to Compose commands.
 ## Browser and office tools
 
 Start the official [Compose profile](self-host.md#optional-runners) or choose
-`browser-office` on Cloudflare. The image includes Impress, Writer, Poppler,
-fontconfig, DejaVu, Liberation, Carlito and Noto fonts. Python includes
-`python-pptx`, `python-docx`, Pillow and pypdf. Both Playwright bindings use
-the system Chromium when given `CHROMIUM_PATH` as the executable path.
+`browser-office` on Cloudflare. In addition to the dev tools, the image includes
+
+- LibreOffice Impress and Writer, Poppler, qpdf, Ghostscript, `python-pptx`,
+  `python-docx` and pypdf for documents and PDFs.
+- ImageMagick (`montage`), `rsvg-convert`, Cairo, CairoSVG and Pillow for graphics.
+- Fontconfig, fontTools, DejaVu, Liberation, Carlito and Noto fonts.
+- Matplotlib, NumPy, pandas and openpyxl for charts and spreadsheets.
+
+Both Python and Node Playwright bindings use the system Chromium when given
+`CHROMIUM_PATH` as the executable path.
 In Node use `require("playwright")` with the supplied `NODE_PATH`.
 
 Run the [offline smoke test](../examples/browser-office/smoke.sh) after
 building the runner. It opens Chromium from Python and Node, creates a
-presentation and renders the first slide through PDF to PNG.
+presentation, renders a slide and packages a contact sheet and spreadsheet.
 
 ```sh
 docker compose --profile browser-office run --rm -T --no-deps runner-browser-office sh < examples/browser-office/smoke.sh

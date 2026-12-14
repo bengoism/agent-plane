@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { CodexHarnessAdapter } from "../src/runner/codex-adapter.ts";
 import type { NormalizedRunEvent, RunConfig } from "../src/contracts/index.ts";
-import { batch } from "./fixture.ts";
+import { batch, extraCA } from "./fixture.ts";
 
 const complete = `console.log(JSON.stringify({type:"turn.completed",usage:{
   input_tokens:100,cached_input_tokens:10,output_tokens:1}}));`;
@@ -49,7 +49,8 @@ async function fixture(t: TestContext, source: string) {
 test("no parent secrets in child env/argv/home, unique proxy per server and cleanup", async t => {
   const { config, events, run } = await fixture(t, `
     if (prompt !== 'only stdin' || args.includes(prompt) || process.env.PARENT_SECRET ||
-        process.cwd() !== process.env.CODEX_HOME || readdirSync('.').sort().join() !== 'auth.json,config.toml' ||
+        process.cwd() !== process.env.CODEX_HOME || readdirSync('.').sort().join() !==
+          (process.env.SSL_CERT_FILE ? 'auth.json,ca-bundle.pem,config.toml' : 'auth.json,config.toml') ||
         args.includes('127.0.0.1') || (statSync('config.toml').mode & 0o777) !== 0o600 ||
         (statSync('.').mode & 0o777) !== 0o700) process.exit(1);
     const ports = [...config.matchAll(/127[.]0[.]0[.]1:([0-9]+)/g)].map(m=>m[1]);
@@ -75,6 +76,26 @@ test("no parent secrets in child env/argv/home, unique proxy per server and clea
   for (const port of ports) await assert.rejects(fetch("http://127.0.0.1:" + port));
   assert.deepEqual(events.map(e => e.seq), [1, 2, 3, 4]);
   assert.equal(events.at(-1)?.type, "run.completed");
+});
+
+test("Codex passes the turn's CA bundle to shell tools and removes it on exit", async t => {
+  const extra = await extraCA(t);
+  const { config, exe, events } = await fixture(t, `
+    const { NODE_EXTRA_CA_CERTS, SSL_CERT_FILE, CURL_CA_BUNDLE, REQUESTS_CA_BUNDLE } = process.env;
+    if (!readFileSync(SSL_CERT_FILE, "utf8").includes("BEGIN CERTIFICATE") ||
+        CURL_CA_BUNDLE !== SSL_CERT_FILE || REQUESTS_CA_BUNDLE !== SSL_CERT_FILE) process.exit(1);
+    message(JSON.stringify({ extraPath: NODE_EXTRA_CA_CERTS, path: SSL_CERT_FILE, home: process.env.HOME }));
+    ${complete}`);
+  const summary = await Effect.runPromise(new CodexHarnessAdapter(exe).run({
+    config: { ...config, allowShell: true },
+  }, e => events.push(e)));
+  assert.equal(summary.outcome, "completed");
+  const event = events.find(e => e.type === "text");
+  assert(event?.type === "text");
+  const { extraPath, path, home } = JSON.parse(event.text);
+  assert.equal(extraPath, extra);
+  assert.equal(path, join(home, "ca-bundle.pem"));
+  assert(!existsSync(path));
 });
 
 test("BYOK reaches Codex only via its own environment, without a shared login file", async t => {

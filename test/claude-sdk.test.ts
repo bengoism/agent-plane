@@ -5,6 +5,7 @@ import { Effect, Fiber } from "effect";
 import type { RunConfig, NormalizedRunEvent } from "../src/contracts/index.ts";
 import { ClaudeSdkHarnessLayer, type QueryFactory } from "../src/runner/claude-sdk-adapter.ts";
 import { runHarness } from "../src/runner/harness.ts";
+import { extraCA } from "./fixture.ts";
 
 const token = crypto.randomUUID();
 const config: RunConfig = {
@@ -107,7 +108,8 @@ for (const mode of ["interrupt", "signal", "timeout", "budget", "failure"] as co
   });
 }
 
-test("SDK pre-approves shell tools in a disposable workspace and masks the proxy", async () => {
+test("SDK pre-approves shell tools in a disposable workspace and masks the proxy", async t => {
+  const extra = await extraCA(t);
   const events: NormalizedRunEvent[] = [], trace: unknown[] = [];
   let home = "", cwd = "", url = "";
   const factory: QueryFactory = ({ options }) => {
@@ -117,6 +119,12 @@ test("SDK pre-approves shell tools in a disposable workspace and masks the proxy
     assert.equal(options.permissionMode, "dontAsk");
     assert.equal(options.env?.RUNNER_SECRET, undefined);
     home = options.env!.CLAUDE_CONFIG_DIR!;
+    const bundle = home + "/ca-bundle.pem";
+    assert.equal(options.env?.NODE_EXTRA_CA_CERTS, extra);
+    assert.equal(options.env?.SSL_CERT_FILE, bundle);
+    assert.equal(options.env?.CURL_CA_BUNDLE, bundle);
+    assert.equal(options.env?.REQUESTS_CA_BUNDLE, bundle);
+    assert(existsSync(bundle));
     cwd = options.cwd!;
     assert.equal(home, options.env?.HOME);
     assert.notEqual(home, cwd);
