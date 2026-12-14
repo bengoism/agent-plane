@@ -125,22 +125,23 @@ export class AnthropicManagedHarnessAdapter implements HarnessAdapter {
     }
 
     const preview = (value: unknown) => JSON.stringify(redact(value, secrets))?.slice(0, 4096);
-    const calls = new Map<string, { tool: string; time: number }>();
+    const calls = new Map<string, { tool: string; time: number; parentCallId?: string }>();
     function observe(e: typeof event.Type) {
       const time = e.processed_at ? Date.parse(e.processed_at) : Date.now();
+      const scope = e.session_thread_id ? { parentCallId: mask(e.session_thread_id, secrets) } : {};
       switch (e.type) {
         case "agent.message": {
           const content = S.decodeUnknownSync(contentBlocks)(e.content);
           const text = content.filter(b => b.type === "text").map(b => b.text).join("\n");
-          if (text) send({ type: "text", text: mask(text, secrets) });
+          if (text) send({ type: "text", ...scope, text: mask(text, secrets) });
           break;
         }
-        case "agent.thinking": send({ type: "thought", text: "Thinking" }); break;
+        case "agent.thinking": send({ type: "thought", ...scope, text: "Thinking" }); break;
         case "agent.tool_use":
         case "agent.mcp_tool_use": {
           const tool = mask(e.name ?? e.type, secrets);
-          calls.set(e.id, { tool, time });
-          send({ type: "tool.started", callId: e.id, tool, payload: preview(e.input),
+          calls.set(e.id, { tool, time, ...scope });
+          send({ type: "tool.started", ...scope, callId: mask(e.id, secrets), tool, payload: preview(e.input),
             server: e.mcp_server_name && mask(e.mcp_server_name, secrets) });
           break;
         }
@@ -148,7 +149,8 @@ export class AnthropicManagedHarnessAdapter implements HarnessAdapter {
         case "agent.mcp_tool_result": {
           const callId = S.decodeUnknownSync(id)(e.mcp_tool_use_id ?? e.tool_use_id);
           const call = calls.get(callId);
-          send({ type: "tool.completed", callId, tool: call?.tool ?? e.type, ok: !e.is_error, payload: preview(e.content),
+          send({ type: "tool.completed", callId: mask(callId, secrets), tool: call?.tool ?? e.type,
+            parentCallId: call?.parentCallId ?? scope.parentCallId, ok: !e.is_error, payload: preview(e.content),
             durationMs: call && Math.max(0, time - call.time) });
           break;
         }
@@ -156,7 +158,7 @@ export class AnthropicManagedHarnessAdapter implements HarnessAdapter {
         case "session.thread_status_idle":
         case "session.thread_status_terminated":
           send({ type: e.type === "session.thread_created" ? "subagent.started" : "subagent.completed",
-            tool: mask(e.agent_name ?? "thread", secrets), callId: S.decodeUnknownSync(id)(e.session_thread_id) });
+            tool: mask(e.agent_name ?? "thread", secrets), callId: mask(S.decodeUnknownSync(id)(e.session_thread_id), secrets) });
           break;
         case "session.status_running": send({ type: "status", state: "running" }); break;
         case "session.status_rescheduled": send({ type: "status", state: "retrying" }); break;

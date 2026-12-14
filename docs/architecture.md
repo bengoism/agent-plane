@@ -162,6 +162,16 @@ letters, digits, underscores or hyphens. Admin lists can also filter by
 | `claude-sdk` | `claude-opus-5-5`, `claude-sonnet-5-5` |
 | `anthropic-managed` | `claude-opus-5-5` with a whole-cent ceiling |
 
+In the [event stream](../src/contracts/stream.ts), a `parentCallId` links
+a tool, thought, reply or nested agent to its owning `subagent.started`
+within the turn. Only unscoped replies update `finalText`. Older turns
+without thread metadata use time windows in the inspector.
+
+A background agent's `tool.completed` acknowledges launch. Its
+`subagent.completed` reports the thread duration, outcome and observed
+usage when available. Thread costs can be partial and are already included
+in the run totals. Use cumulative `usage` events for budget tracking.
+
 ## Run lifecycle
 
 1. **Authenticate and admit.** The router hashes the project token, looks

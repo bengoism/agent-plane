@@ -62,15 +62,18 @@ export interface RunSummary {
   usage: Usage;
 }
 
-type Tool = { callId: string; tool: string; server?: string; payload?: string };
+type Scoped = { parentCallId?: string };
+type Call = Scoped & { callId: string; tool: string };
+type Tool = Call & { server?: string; payload?: string };
 export type EventBody =
   | { type: "run.started"; harness: HarnessKind; model: string }
   | { type: "status"; state: "running" | "retrying" }
   | { type: "status"; state: "mcp"; server: string; method: string; tool?: string; httpStatus: number; durationMs: number }
-  | { type: "thought" | "text"; text: string }
+  | ({ type: "thought" | "text"; text: string } & Scoped)
   | ({ type: "tool.started" } & Tool)
   | ({ type: "tool.completed"; ok: boolean; durationMs?: number } & Tool)
-  | { type: "subagent.started" | "subagent.completed"; callId: string; tool: string }
+  | ({ type: "subagent.started"; description?: string; subagentType?: string } & Call)
+  | ({ type: "subagent.completed"; ok?: boolean; durationMs?: number; usage?: Usage } & Call)
   | { type: "artifact"; path: string }
   | { type: "usage"; usage: Usage } // cumulative snapshot
   | { type: "budget.warning" | "budget.exceeded"; costUsdNanos: number; thresholdUsd: number }

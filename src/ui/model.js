@@ -74,7 +74,7 @@ function correlate(steps, requests) {
 
 export function build(run, events) {
   const steps = [], roots = [], threads = [], requests = [];
-  const parents = new Map();
+  const parents = new Map(), inferred = new Map(), scopedTurns = new Set();
   const files = new Set(), calls = new Map(), agents = new Map(), active = [];
   let turn = 0, offset = 0, origin = Date.parse(events[0]?.ts ?? run.startedAt);
   let cost = 0, pending = 0, previous, result, error, usage = run.usage;
@@ -89,7 +89,7 @@ export function build(run, events) {
       calls.clear();
       agents.clear();
       active.length = 0;
-      previous = result = error = undefined;
+      previous = error = undefined;
       pending = 0;
       continue;
     }
@@ -133,6 +133,8 @@ export function build(run, events) {
       }
       if (type === "subagent.started") {
         step.agent = true;
+        step.cost = undefined;
+        if (event.description != null || event.subagentType != null) scopedTurns.add(turn);
         step.kind = "agent";
         step.family = undefined;
         step.title = firstText(event.description, step.input?.description, event.subagentType, step.tool);
@@ -142,14 +144,21 @@ export function build(run, events) {
         active.push(step);
       }
       if (type.endsWith(".completed")) {
-        step.end ??= time;
-        step.duration ??= event.durationMs;
+        // A background tool can finish launching long before its agent exits.
+        if (!step.agent || type === "subagent.completed" || event.durationMs == null) {
+          step.end ??= time;
+          step.duration ??= event.durationMs;
+        }
         if (event.ok === false) step.failed = true;
         if (type === "tool.completed") step.output = parse(event.payload);
         else {
           const index = active.indexOf(step);
           if (index >= 0) active.splice(index, 1);
-          step.cost = event.usage?.costUsdNanos;
+          if (event.ok != null || event.durationMs != null || event.usage) scopedTurns.add(turn);
+          if (event.usage) {
+            step.usage = event.usage;
+            step.cost = event.usage.costUsdNanos;
+          }
         }
       }
     } else if (type === "thought" || type === "text") {
@@ -168,15 +177,15 @@ export function build(run, events) {
       step.seq = seq;
       step.turn = turn;
       step.children = [];
-      parents.set(step, active.findLast(s => s !== step));
+      if (step.words || step.tool) inferred.set(step, active.findLast(s => s !== step));
       steps.push(step);
     }
     // A wrapper and its subagent share a call ID. Either may name the parent.
     if (event.parentCallId !== undefined) {
+      scopedTurns.add(turn);
       const parent = agents.get(event.parentCallId);
       parents.set(step, parent?.seq < step.seq ? parent : undefined);
     }
-    if (type === "text" && !parents.get(step)) result = step.title;
     if (step.agent) {
       previous = undefined;
     } else if (step.words || step.tool) {
@@ -189,7 +198,10 @@ export function build(run, events) {
   }
 
   for (const step of steps) {
-    const parent = parents.get(step);
+    // In a scoped turn an omitted parent means the main thread, even while
+    // siblings overlap. Only older turns need the active time window.
+    const parent = scopedTurns.has(step.turn) ? parents.get(step) : inferred.get(step);
+    if (step.turn === turn && step.words && step.kind === "reply" && !parent && !parents.has(step)) result = step.title;
     if (parent) {
       step.parent = parent.id;
       parent.children.push(step);
@@ -203,7 +215,7 @@ export function build(run, events) {
     s.duration ??= Math.max(0, (s.end ?? run.durationMs) - s.start);
     if (s.agent) {
       const output = Array.isArray(s.output) ? s.output.find(part => typeof part?.text === "string")?.text : s.output;
-      s.note = firstText(output, s.children.findLast(c => c.kind === "reply")?.title, s.agentType) || s.children.length + " steps";
+      s.note = firstText(s.children.findLast(c => c.words && c.kind === "reply")?.title, output) || s.children.length + " steps";
     } else if (s.tool) {
       count++;
       const key = s.server ? s.title : s.tool;

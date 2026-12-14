@@ -286,7 +286,7 @@ export async function detail({ main, signal, id }) {
     name.append(s.title);
     if (s.group && s.failed) name.append(el("span", " · " + s.failed + " failed", "err"));
     const type = el("span", s.kind, "k");
-    const time = el("span", s.duration ? dur(s.duration) : "", "d");
+    const time = el("span", s.duration || (s.agent && s.end != null) ? dur(s.duration) : "", "d");
     if (s.words) time.title = "Estimated from the preceding event";
     const label = el("span", "", waterfall ? "wl" : "main");
     if (waterfall) {
@@ -295,10 +295,12 @@ export async function detail({ main, signal, id }) {
     } else {
       const note = s.mcp ? "HTTP " + s.mcp.httpStatus + " · " + dur(s.mcp.durationMs) : s.note ?? "";
       const sub = el("span", "", s.group ? "sub mono" : "sub");
-      sub.append(el("span", s.kind + (note ? " · " : ""), "k2"), note);
+      const agentType = s.agentType !== s.title ? s.agentType : undefined;
+      sub.append(el("span", s.kind + (note ? " · " : ""), "k2"), [agentType, note].filter(Boolean).join(" · "));
       label.append(name, sub);
-      const cost = el("span", s.cost ? money(s.cost) : "", "c");
-      if (s.cost) cost.title = "Change in cumulative usage";
+      const cost = el("span", s.cost || s.usage ? money(s.cost) : "", "c");
+      if (s.usage) cost.title = "Observed subagent usage. Background counts may be partial.";
+      else if (s.cost) cost.title = "Change in cumulative usage";
       row.append(el("span", clock(s.start), "t"), type, label, time, cost);
     }
     return row;
@@ -325,7 +327,7 @@ export async function detail({ main, signal, id }) {
     } else {
       const flat = q || kind !== "All";
       const rows = flat ? model.steps.filter(s => filters.get(kind)(s) && (!q ||
-        JSON.stringify([s.kind, s.title, s.note, s.input, s.output, s.mcp]).toLowerCase().includes(q))) : model.rows;
+        JSON.stringify([s.kind, s.title, s.agentType, s.note, s.input, s.output, s.mcp]).toLowerCase().includes(q))) : model.rows;
       if (tab === "Waterfall" && rows.length) list.append(group("wrow waxis", "", axis(run.durationMs, [0, .25, .5, .75, 1]), ""));
       function append(parent, rows, depth) {
         for (const s of rows) {
