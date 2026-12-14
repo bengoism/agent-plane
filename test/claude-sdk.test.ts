@@ -135,3 +135,133 @@ test("SDK pre-approves shell tools in a disposable workspace and masks the proxy
   assert(!JSON.stringify([trace, events]).includes(url) && !JSON.stringify([trace, events]).includes(token));
   await assert.rejects(fetch(url));
 });
+
+async function replay(frames: unknown[], maxUsd = 1, model = config.model) {
+  const events: NormalizedRunEvent[] = [];
+  const query: QueryFactory = () => ({
+    async *[Symbol.asyncIterator]() { yield* frames; },
+    close() {},
+  });
+  const budget = { ...config.budget, maxUsd };
+  const summary = await Effect.runPromise(runHarness({ config: { ...config, model, budget, mcpServers: [] } },
+    e => events.push(e)).pipe(Effect.provide(ClaudeSdkHarnessLayer(query))));
+  return { summary, events };
+}
+
+const child = { type: "assistant", parent_tool_use_id: "one", message: {
+  id: "child", model: "claude-haiku-4-5-20251001", role: "assistant",
+  usage: { input_tokens: 5, output_tokens: 2, cache_read_input_tokens: 4, cache_creation_input_tokens: 3,
+    cache_creation: { ephemeral_1h_input_tokens: 1, ephemeral_5m_input_tokens: 2 } },
+  content: [{ type: "thinking", thinking: "internal plan" }, { type: "text", text: "internal answer" },
+    { type: "tool_use", id: "two", name: "Read", input: { file_path: "notes.txt" } }],
+} };
+const answer = { type: "assistant", parent_tool_use_id: null, message: {
+  id: "answer", model: "claude-opus-5-5-20260401", usage: { input_tokens: 2, output_tokens: 1 },
+  content: [{ type: "text", text: "done" }],
+} };
+
+test("SDK isolates subagent text, tracks nested tools and reconciles task and compaction usage per model", async () => {
+  const task = { type: "system", task_id: "task", run_id: "run", tool_use_id: "one" };
+  const progress = { total_tokens: 14, tool_uses: 1, duration_ms: 1000 };
+  const { summary, events } = await replay([
+    { type: "system", subtype: "init" },
+    { ...assistant, parent_tool_use_id: null },
+    { ...task, subtype: "task_started", description: "Read notes", subagent_type: "general-purpose" },
+    { type: "user", parent_tool_use_id: "one", message: { role: "user", content: "Read notes" } },
+    { type: "stream_event", parent_tool_use_id: "one", event: { type: "message_start" } },
+    child,
+    { type: "tool_progress", parent_tool_use_id: "one", tool_use_id: "two", tool_name: "Read" },
+    { ...task, subtype: "task_progress", description: "Reading notes", usage: progress, last_tool_name: "Read" },
+    { type: "user", parent_tool_use_id: "one", message: { content: [
+      { type: "tool_result", tool_use_id: "two", content: "notes", is_error: null }] } },
+    { ...task, subtype: "task_notification", usage: progress, status: "completed", summary: "Read notes" },
+    { type: "user", parent_tool_use_id: null, message: { content: [
+      { type: "tool_result", tool_use_id: "one", content: "report" }] } },
+    { type: "system", subtype: "compact_boundary" },
+    answer,
+    { ...result, usage: { input_tokens: 12, output_tokens: 4 }, modelUsage: {
+      "claude-opus-5-5": { inputTokens: 11, outputTokens: 4, cacheReadInputTokens: 2, cacheCreationInputTokens: 0 },
+      "claude-haiku-4-5": { inputTokens: 5, outputTokens: 2, cacheReadInputTokens: 3, cacheCreationInputTokens: 3 },
+      "claude-sonnet-5-5-20260401": { inputTokens: 2, outputTokens: 1, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
+    } },
+  ]);
+  assert.equal(summary.outcome, "completed");
+  assert.deepEqual(events.flatMap(e => e.type === "text" ? [e.text] : []), ["done"]);
+  assert.doesNotMatch(JSON.stringify(events), /internal/);
+  assert.deepEqual(events.flatMap(e => "callId" in e ? [[e.type, e.callId, e.tool]] : []), [
+    ["tool.started", "one", "Agent"], ["subagent.started", "one", "Agent"], ["tool.started", "two", "Read"],
+    ["tool.completed", "two", "Read"], ["tool.completed", "one", "Agent"], ["subagent.completed", "one", "Agent"],
+  ]);
+  assert.deepEqual(events.flatMap(e => e.type === "usage" ? [e.usage.costUsdNanos] : []),
+    [100000, 119900, 147900, 162300]);
+  assert.deepEqual(summary.usage, { inputTokens: 28, cachedInputTokens: 6, cacheWriteInputTokens: 3,
+    outputTokens: 7, costUsdNanos: 162300 });
+});
+
+test("SDK late subagent text leaves the main answer intact and main-only usage retains same-model children", async () => {
+  const late = { ...child, message: { ...child.message, model: null, usage,
+    content: [{ type: "text", text: "late" }] } };
+  const { summary, events } = await replay([answer, late, late,
+    { ...child, message: { usage: null, content: [{ type: "compaction", content: null }] } },
+    { type: "result", subtype: "success", result: "done", usage },
+  ]);
+  assert.equal(summary.outcome, "completed");
+  assert.deepEqual(events.flatMap(e => e.type === "text" ? [e.text] : []), ["done"]);
+  assert.equal(summary.usage.costUsdNanos, 200000);
+});
+
+test("SDK attributes missing child models once across repeated IDs and final model totals", async () => {
+  const part = result.modelUsage["claude-opus-5-5"];
+  const final = { ...result, modelUsage: { "claude-opus-5-5": part, "claude-haiku-4-5": part } };
+  const unknown = { ...child, message: { ...child.message, model: null, usage, content: [] } };
+  const known = { ...unknown, message: { ...unknown.message, model: "claude-haiku-4-5" } };
+  for (const frames of [[unknown], [unknown, known], [known, unknown]]) {
+    const { summary } = await replay([assistant, ...frames, final], 0.000215);
+    assert.equal(summary.outcome, "completed");
+    assert.equal(summary.usage.inputTokens, 20);
+    assert.equal(summary.usage.outputTokens, 6);
+    assert.equal(summary.usage.costUsdNanos, frames[0] === known ? 125000 : 200000);
+  }
+});
+
+test("SDK retains streamed output when a lower result total adds a cache read", async () => {
+  const part = { inputTokens: 9, outputTokens: 2, cacheReadInputTokens: 1, cacheCreationInputTokens: 0 };
+  const final = { ...result, modelUsage: { "claude-opus-5-5": part } };
+  const { summary } = await replay([assistant, final]);
+  assert.equal(summary.outcome, "completed");
+  assert.deepEqual(summary.usage, { inputTokens: 11, cachedInputTokens: 1, cacheWriteInputTokens: 0,
+    outputTokens: 3, costUsdNanos: 100200 });
+  assert.equal((await replay([assistant, final], 0.0001002)).summary.outcome, "budget.exceeded");
+});
+
+test("SDK stops at the subagent budget before the next frame and at the reconciled alias total", async () => {
+  const live = await replay([assistant, child, answer, result], 0.0001199);
+  assert.equal(live.summary.outcome, "budget.exceeded");
+  assert.equal(live.summary.usage.costUsdNanos, 119900);
+  assert(!live.events.some(e => e.type === "text" || ("callId" in e && e.callId === "two")));
+  const part = result.modelUsage["claude-opus-5-5"];
+  const final = await replay([assistant, { ...result, modelUsage: {
+    "claude-opus-5-5": part, alias: { ...part, canonicalModel: "claude-opus-5-5-20260401" },
+  } }], 0.0002);
+  assert.equal(final.summary.outcome, "budget.exceeded");
+  assert.equal(final.summary.usage.costUsdNanos, 200000);
+  assert(final.events.some(e => e.type === "budget.exceeded"));
+  assert(!final.events.some(e => e.type === "text"));
+});
+
+test("SDK rejects unknown models, invalid counters and helper models as the run model", async () => {
+  const part = result.modelUsage["claude-opus-5-5"];
+  for (const frame of [
+    { ...child, message: { ...child.message, model: "claude-haiku-4-5-extra" } },
+    { ...child, message: { ...child.message, usage: { ...usage, input_tokens: -1 } } },
+    { ...result, usage: { ...usage, output_tokens: 0.5 } },
+    { ...result, modelUsage: { unknown: part } },
+    { ...result, modelUsage: { "claude-haiku-4-5-20260231": part } },
+    { ...result, modelUsage: { "claude-opus-5-5": { ...part, outputTokens: -1 } } },
+    { ...result, modelUsage: { "claude-opus-5-5": { ...part, cacheCreationEphemeral1hInputTokens: 1 } } },
+    { ...result, modelUsage: { "claude-opus-5-5": { ...part, inputTokens: Number.MAX_SAFE_INTEGER } } },
+  ]) assert.equal((await replay([answer, frame, result])).summary.outcome, "failed");
+  for (const model of ["claude-haiku-4-5", "claude-opus-5-5-20260401"]) {
+    await assert.rejects(replay([result], 1, model), { _tag: "ValidationError" });
+  }
+});

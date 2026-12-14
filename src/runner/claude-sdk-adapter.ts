@@ -16,37 +16,114 @@ const counters = S.Struct({
   input_tokens: count, output_tokens: count,
   cache_read_input_tokens: S.optionalKey(S.NullOr(count)),
   cache_creation_input_tokens: S.optionalKey(S.NullOr(count)),
-  cache_creation: S.optionalKey(S.NullOr(S.Struct({ ephemeral_1h_input_tokens: S.optionalKey(count) }))),
+  cache_creation: S.optionalKey(S.NullOr(S.Struct({
+    ephemeral_1h_input_tokens: S.optionalKey(count), ephemeral_5m_input_tokens: S.optionalKey(count),
+  }))),
 });
+const optionalString = S.optionalKey(S.NullOr(S.String));
 const block = S.Struct({
-  type: S.String, text: S.optionalKey(S.String), thinking: S.optionalKey(S.String),
-  name: S.optionalKey(S.String), id: S.optionalKey(S.String), tool_use_id: S.optionalKey(S.String),
-  is_error: S.optionalKey(S.Boolean), input: S.optionalKey(S.Unknown), content: S.optionalKey(S.Unknown),
+  type: S.String, text: optionalString, thinking: optionalString,
+  name: optionalString, id: optionalString, tool_use_id: optionalString,
+  is_error: S.optionalKey(S.NullOr(S.Boolean)), input: S.optionalKey(S.Unknown), content: S.optionalKey(S.Unknown),
 });
 const modelTotals = S.Record(S.String, S.Struct({
   inputTokens: count, outputTokens: count, cacheReadInputTokens: count, cacheCreationInputTokens: count,
-  cacheCreationEphemeral1hInputTokens: S.optionalKey(count), canonicalModel: S.optionalKey(S.String),
+  cacheCreationEphemeral1hInputTokens: S.optionalKey(count), cacheCreationEphemeral5mInputTokens: S.optionalKey(count),
+  canonicalModel: S.optionalKey(S.String),
 }));
-const envelope = S.Struct({
-  type: S.String, subtype: S.optionalKey(S.String), result: S.optionalKey(S.String),
-  modelUsage: S.optionalKey(modelTotals), is_error: S.optionalKey(S.Boolean), usage: S.optionalKey(counters),
-  message: S.optionalKey(S.Unknown),
+const envelope = S.Struct({ type: S.String });
+const resultFrame = S.Struct({
+  subtype: S.String, result: S.optionalKey(S.String), is_error: S.optionalKey(S.Boolean),
+  modelUsage: S.optionalKey(modelTotals), usage: S.optionalKey(counters),
 });
-const message = S.Struct({
-  id: S.optionalKey(S.String), model: S.optionalKey(S.String), content: S.Union([S.String, S.Array(block)]), usage: S.optionalKey(counters),
+const messageFrame = S.Struct({
+  parent_tool_use_id: optionalString,
+  message: S.Struct({
+    id: S.optionalKey(S.String), model: optionalString,
+    content: S.Union([S.String, S.Array(block)]), usage: S.optionalKey(S.NullOr(counters)),
+  }),
 });
 
-function price(model: string, c: typeof counters.Type) {
-  if (model !== "claude-sonnet-5-5" && model !== "claude-opus-5-5") throw new HarnessError();
-  const cached = c.cache_read_input_tokens ?? 0, writes = c.cache_creation_input_tokens ?? 0;
-  const hour = c.cache_creation?.ephemeral_1h_input_tokens ?? 0;
-  if (hour > writes) throw new HarnessError();
-  const next = addUsage(model, emptyUsage(), {
-    inputTokens: c.input_tokens + cached + writes, cachedInputTokens: cached,
-    cacheWriteInputTokens: writes, outputTokens: c.output_tokens,
+const hourPremium = { "claude-opus-5-5": 3000, "claude-sonnet-5-5": 1500, "claude-haiku-4-5": 750 };
+type Model = keyof typeof hourPremium;
+
+function billingModel(name: string): Model {
+  const base = name.replace(/-(20\d{2})(\d{2})(\d{2})$/, (_, year, month, day) => {
+    const date = year + "-" + month + "-" + day;
+    const time = Date.parse(date);
+    if (!Number.isFinite(time) || new Date(time).toISOString().slice(0, 10) !== date) throw new HarnessError();
+    return "";
   });
-  next.costUsdNanos += hour * (model === "claude-sonnet-5-5" ? 1500 : 3000);
-  return next;
+  if (!Object.hasOwn(hourPremium, base)) throw new HarnessError();
+  return base as Model;
+}
+
+// Keep uncached input separate until pricing. Hourly writes are a subset of all writes.
+const zero = { input: 0, read: 0, writes: 0, hour: 0, output: 0 };
+type Counts = typeof zero;
+const categories = Object.keys(zero) as (keyof Counts)[];
+type Totals = Map<Model | undefined, Counts>;
+type RequestUsage = { model: Model | undefined; counts: Counts; subagent: boolean };
+
+function counts(c: typeof counters.Type): Counts {
+  const writes = c.cache_creation_input_tokens ?? 0, hour = c.cache_creation?.ephemeral_1h_input_tokens ?? 0;
+  if (hour + (c.cache_creation?.ephemeral_5m_input_tokens ?? 0) > writes) throw new HarnessError();
+  return { input: c.input_tokens, read: c.cache_read_input_tokens ?? 0, writes, hour, output: c.output_tokens };
+}
+
+function accumulate(totals: Totals, model: Model | undefined, next: Counts, previous = zero) {
+  const sum = totals.get(model) ?? { ...zero };
+  for (const k of categories) {
+    if (next[k] < previous[k]) throw new HarnessError();
+    sum[k] += next[k] - previous[k];
+  }
+  totals.set(model, sum);
+}
+
+function reconcile(streamed: Totals, e: typeof resultFrame.Type, mainModel: Model, requests: Iterable<RequestUsage>) {
+  const models = Object.entries(e.modelUsage ?? {});
+  const reported: Totals = new Map();
+  const main = e.usage && counts(e.usage);
+  for (const [name, u] of models) {
+    accumulate(reported, billingModel(u.canonicalModel ?? name), counts({
+      input_tokens: u.inputTokens, output_tokens: u.outputTokens,
+      cache_read_input_tokens: u.cacheReadInputTokens, cache_creation_input_tokens: u.cacheCreationInputTokens,
+      cache_creation: { ephemeral_1h_input_tokens: u.cacheCreationEphemeral1hInputTokens ?? 0,
+        ephemeral_5m_input_tokens: u.cacheCreationEphemeral5mInputTokens ?? 0 },
+    }));
+  }
+  // Only modelUsage includes subagents. Add them back for the main-loop fallback.
+  if (!models.length && main) {
+    accumulate(reported, mainModel, main);
+    for (const req of requests) {
+      if (req.subagent && req.model) accumulate(reported, req.model, req.counts);
+    }
+  }
+  // Sum aliases before comparing. A late cache hit must not erase ordinary input.
+  const unassigned = models.length ? streamed.get(undefined) : undefined;
+  for (const [name, total] of reported) {
+    const seen = streamed.get(name) ?? zero;
+    for (const k of categories) {
+      total[k] = Math.max(total[k], seen[k]);
+      // New model totals can explain previously unattributed child tokens.
+      if (unassigned) unassigned[k] = Math.max(0, unassigned[k] - (total[k] - seen[k]));
+    }
+    streamed.set(name, total);
+  }
+  return reported.size > 0;
+}
+
+function price(totals: Totals, fallback: Model) {
+  let usage = emptyUsage();
+  for (const [name, c] of totals) {
+    const model = name ?? fallback;
+    usage = addUsage(model, usage, {
+      inputTokens: c.input + c.read + c.writes, cachedInputTokens: c.read,
+      cacheWriteInputTokens: c.writes, outputTokens: c.output,
+    });
+    usage.costUsdNanos += c.hour * hourPremium[model];
+  }
+  return usage;
 }
 
 export class ClaudeSdkHarnessAdapter implements HarnessAdapter {
@@ -71,58 +148,67 @@ export class ClaudeSdkHarnessAdapter implements HarnessAdapter {
       emit({ runId, seq: ++seq, ts: new Date().toISOString(), ...safe });
     };
     const calls = new Map<string, string>();
-    const requests = new Map<string, Usage>();
-    function meter(next: Usage, id?: string) {
-      // Assistant frames can share a message ID. The result is a turn total.
-      if (id) {
-        const previous = requests.get(id) ?? emptyUsage();
-        requests.set(id, { ...next });
-        for (const k of Object.keys(next) as (keyof Usage)[]) next[k] += usage[k] - previous[k];
-      }
-      for (const k of Object.keys(next) as (keyof Usage)[]) {
+    const mainModel = billingModel(model);
+    const requests = new Map<string, RequestUsage>();
+    const streamed: Totals = new Map();
+    function meter() {
+      const next = price(streamed, mainModel);
+      // A child without a model is provisionally priced at the main rate.
+      // Resolving it to a cheaper model must not roll back a published snapshot.
+      next.costUsdNanos = Math.max(usage.costUsdNanos, next.costUsdNanos);
+      const keys = Object.keys(next) as (keyof Usage)[];
+      for (const k of keys) {
         if (!Number.isSafeInteger(next[k]) || next[k] < usage[k]) throw new HarnessError();
       }
-      if (usage.costUsdNanos !== next.costUsdNanos) send({ type: "usage", usage: next });
+      if (keys.some(k => next[k] !== usage[k])) send({ type: "usage", usage: next });
       usage = next;
       const { costUsdNanos } = usage;
       if (!warned && costUsdNanos / 1e9 >= budget.softWarnUsd) {
         warned = true;
         send({ type: "budget.warning", costUsdNanos, thresholdUsd: budget.softWarnUsd });
       }
-      return costUsdNanos / 1e9 >= budget.maxUsd;
+      if (costUsdNanos / 1e9 >= budget.maxUsd) throw new BudgetExceededError();
     }
     const preview = (v: unknown) => JSON.stringify(redact(v, secrets))?.slice(0, 4096);
     function observe(raw: unknown) {
       ctx.trace?.(redact(raw, secrets));
-      const e = S.decodeUnknownSync(envelope)(raw);
-      if (e.type === "result") {
-        // SDK result.usage covers the main loop only. modelUsage also includes
-        // subagents, compaction and other auxiliary calls, split by model.
-        const models = Object.entries(e.modelUsage ?? {});
-        if (models.length) {
-          const total = emptyUsage();
-          for (const [name, u] of models) {
-            const part = price(u.canonicalModel ?? name, {
-              input_tokens: u.inputTokens, output_tokens: u.outputTokens,
-              cache_read_input_tokens: u.cacheReadInputTokens, cache_creation_input_tokens: u.cacheCreationInputTokens,
-              cache_creation: { ephemeral_1h_input_tokens: u.cacheCreationEphemeral1hInputTokens ?? 0 },
-            });
-            for (const k of Object.keys(total) as (keyof Usage)[]) total[k] += part[k];
-          }
-          if (meter(total)) throw new BudgetExceededError();
-        } else if (e.usage && meter(price(model, e.usage))) throw new BudgetExceededError();
+      const { type } = S.decodeUnknownSync(envelope)(raw);
+      if (type === "result") {
+        const e = S.decodeUnknownSync(resultFrame)(raw);
+        const hasUsage = reconcile(streamed, e, mainModel, requests.values());
+        meter();
         if (e.subtype === "error_max_budget_usd") throw new BudgetExceededError();
-        if (e.subtype !== "success" || e.is_error || (!models.length && !e.usage)) throw new HarnessError();
+        if (e.subtype !== "success" || e.is_error || !hasUsage) throw new HarnessError();
         if (e.result && lastText !== e.result) send({ type: "text", text: e.result });
         return true;
       }
-      if (e.type !== "assistant" && e.type !== "user") return false;
-      const msg = S.decodeUnknownSync(message)(e.message);
-      if (msg.usage && msg.id && meter(price(msg.model ?? model, msg.usage), msg.id)) throw new BudgetExceededError();
+      if (type !== "assistant" && type !== "user") return false;
+      const { message: msg, parent_tool_use_id } = S.decodeUnknownSync(messageFrame)(raw);
+      const subagent = parent_tool_use_id != null;
+      if (type === "assistant" && msg.usage) {
+        if (!msg.id) throw new HarnessError();
+        const previous = requests.get(msg.id);
+        const fallback = previous?.model ?? (subagent ? undefined : mainModel);
+        const name = msg.model == null ? fallback : billingModel(msg.model);
+        const next = counts(msg.usage);
+        if (previous && (previous.subagent !== subagent || (previous.model && previous.model !== name))) {
+          throw new HarnessError();
+        }
+        if (previous && previous.model !== name) {
+          const unassigned = streamed.get(undefined)!;
+          for (const k of categories) unassigned[k] -= previous.counts[k];
+          accumulate(streamed, name, previous.counts);
+        }
+        accumulate(streamed, name, next, previous?.counts);
+        requests.set(msg.id, { model: name, counts: next, subagent });
+        meter();
+      }
       if (typeof msg.content === "string") return false;
       for (const b of msg.content) {
-        if (b.type === "thinking" && b.thinking) send({ type: "thought", text: b.thinking });
-        if (e.type === "assistant" && b.type === "text" && b.text) send({ type: "text", text: lastText = b.text });
+        if (type === "assistant" && !subagent) {
+          if (b.type === "thinking" && b.thinking) send({ type: "thought", text: b.thinking });
+          if (b.type === "text" && b.text) send({ type: "text", text: lastText = b.text });
+        }
         if (b.type === "tool_use" && b.id && b.name) {
           calls.set(b.id, b.name);
           send({ type: "tool.started", callId: b.id, tool: b.name, payload: preview(b.input) });

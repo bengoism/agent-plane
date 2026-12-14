@@ -23,6 +23,7 @@ independently of any negotiated rates or provider invoice.
 | `gpt-6.3-astra` above 272,000 input | 16,000 | 800 | 20,000 | 60,000 |
 | `claude-opus-5-5` | 4,000 | 200 | 5,000 (5m) / 8,000 (1h) | 20,000 |
 | `claude-sonnet-5-5` | 2,000 | 100 | 2,500 (5m) / 4,000 (1h) | 10,000 |
+| [`claude-haiku-4-5`](https://platform.claude.com/docs/en/about-claude/pricing) (SDK helpers only) | 1,000 | 100 | 1,250 (5m) / 2,000 (1h) | 5,000 |
 
 Normalized `inputTokens` includes cache reads and writes. The calculator
 checks that the counts are nonnegative safe integers and reads plus writes
@@ -61,9 +62,12 @@ minutes). Reported one-hour writes cost 2×, adding 3,000 nanodollars each
 for Opus or 1,500 for [Sonnet 5.5](https://platform.claude.com/docs/en/models/sonnet-5-5/overview).
 
 - [Claude SDK](../src/runner/claude-sdk-adapter.ts) replaces repeated frames
-  for the same message ID. It reconciles against final `modelUsage` totals,
-  pricing each model separately, including subagents, compaction and other
-  auxiliary calls. The fallback `result.usage` covers the main loop.
+  for the same message ID. For each model and token category, it uses the
+  higher of streamed usage and final `modelUsage`, including subagents and
+  compaction. Dated IDs use the base model's rates. If a child omits its
+  model, the SDK adapter estimates its cost at the main rate until the model
+  is known. Published costs never decrease. The fallback `result.usage` covers
+  only the main loop, so the adapter keeps observed subagent usage separately.
 - [Managed Agents](../src/runner/anthropic-managed-adapter.ts) polls ordered
   event pages, deduplicates IDs and reads cumulative session snapshots.
   The adapter sets a [provider budget](https://platform.claude.com/docs/en/managed-agents/sessions)

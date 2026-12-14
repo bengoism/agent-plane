@@ -17,6 +17,9 @@ export function priceUsdNanos(model: string, tokens: Tokens, tierInputTokens = t
     case "claude-sonnet-5-5":
       rates = [2000, 100, 2500, 10000];
       break;
+    case "claude-haiku-4-5":
+      rates = [1000, 100, 1250, 5000];
+      break;
     default:
       throw new Error("Unknown model");
   }
