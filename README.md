@@ -14,21 +14,36 @@ latency and cost in the built-in Run Inspector.
 - **Self-service projects.** Create tenants, bring your own provider keys
   (encrypted with AES-256-GCM), rotate credentials and set UTC monthly limits.
 - **A/B evaluations.** Give runs the same `evalGroupId` to see what changed
-  against the oldest run. Open a run for its event timeline and masked trace.
+  against the oldest run.
+- **Run Inspector.** Follow a run live as a grouped timeline or waterfall, with
+  nested subagent threads, per-thread cost and masked provider errors.
 - **Portable core.** Effect v4 layers connect the same Fetch router to local
   SQLite or standard PostgreSQL and ordinary Docker runner images.
 
 ## Run Inspector
 
-In **Runs**, open an eval group to compare results. In this synthetic example,
-both agents found the same two layout defects, with different costs and timings.
+Open a run to follow it live. The timeline groups repeated tool calls, nests
+each subagent's steps under its thread and shows what every thread cost. Select
+a step to inspect its input, output and call ID next to the timeline.
 
-![Codex and Claude SDK results side by side, with cost and duration deltas](docs/assets/inspector-runs.png)
+![Run timeline with an expanded subagent thread, per-step cost and the inspector open on a failed command](docs/assets/inspector-detail.png)
 
-In **Projects**, check which provider keys each project uses, track monthly
-spend and rotate client keys or webhook secrets.
+Switch to **Waterfall** to see where the time went. Bars share one colour per
+category, so parallel subagents, slow tools and failed steps stand out.
 
-![Two demo projects with masked key prefixes, BYOK settings and monthly budgets](docs/assets/inspector-projects.png)
+![Colour-coded waterfall with two parallel subagent spans, grouped tool calls and a legend](docs/assets/inspector-waterfall.png)
+
+**Runs** lists every run with its status, model, duration and cost. Runs that
+failed or exceeded their budget are marked. Open one to read the provider
+error with secrets masked. Open an eval group, such as `nav-375` in this
+synthetic example, to compare Codex and Claude Agent SDK side by side.
+
+![Runs list with status pills, project chips, an A/B eval group and a run over budget](docs/assets/inspector-runs.png)
+
+In **Projects**, check which provider keys each project brings, track monthly
+spend against its limit, rotate credentials and manage runner environments.
+
+![Two projects with masked key prefixes, BYOK providers and monthly budgets, above four runner environments](docs/assets/inspector-projects.png)
 
 ## Get started
 
