@@ -1,3 +1,4 @@
+import { capacity } from "./config.ts";
 import { access, constants, mkdir } from "node:fs/promises";
 import { isIP } from "node:net";
 import { isAbsolute } from "node:path";
@@ -45,6 +46,7 @@ function config(env: NodeJS.ProcessEnv) {
     options: {
       adminToken: token("ADMIN_TOKEN"), localInspector: false,
       publicOrigin: env.PUBLIC_ORIGIN ? publicOrigin() : undefined,
+      limits: capacity(env),
       platform: {
         geminiApiKey: env.GEMINI_API_KEY ? token("GEMINI_API_KEY") : undefined,
         codexApiKey: env.CODEX_API_KEY ? token("CODEX_API_KEY") : undefined,

@@ -17,10 +17,14 @@ Changes affect new runs and follow-up turns. A running turn keeps its initial po
 writes** checkbox sets `allowShell` for every project using the environment.
 Only administrators can change it. The control plane reads it at the start of
 each turn. The public run and message endpoints reject an `allowShell` field.
+The container server also requires `RUNNER_ALLOW_SHELL=1` or it returns 403
+for a shell request. Compose sets this only on dev and browser-office.
+Cloudflare sets it per turn when the policy permits shell and neither the
+image nor the profile is minimal. Keep shell off in the minimal catalog entry.
 
 With shell enabled, Codex, Antigravity CLI and Claude SDK start in a fresh writable workspace
-separate from their private configuration directory. Both directories are
-removed after the turn. Send files through an approved MCP tool before the
+separate from their private configuration directory. Every turn also gets a private temporary directory
+for `TMPDIR`, `TEMP` and `TMP`. Cleanup removes all three directories. Send files through an approved MCP tool before the
 turn ends. Follow-ups get a new workspace.
 
 Codex uses medium reasoning and `workspace-write` locally. In the container
@@ -32,13 +36,22 @@ Agent and the configured MCP tools.
 
 Antigravity CLI uses [permissions.deny](https://antigravity.google/docs/permissions)
 in the temporary settings file. With shell off, `command(*)`, `read_file(*)`,
-`write_file(*)`, `read_url(*)` and `execute_url(*)` block terminal, file and URL
-actions even in noninteractive mode. To keep MCP tools usable without file
+`write_file(*)`, `read_url(*)`, `execute_url(*)` and `download_url(*)` block terminal,
+file and URL actions. A private `~/.gemini/config/hooks.json` adds a
+`PreToolUse` check that allows only final answers and this turn's MCP servers.
+The wrapper returns an explicit denial on checker errors. Enforcement depends
+on agy loading and running user hooks. To keep MCP tools usable without file
 reads, the runner makes the schema cache read-only. This triggers agy's
 [eager loading fallback](https://antigravity.google/docs/mcp) and includes
 tool schemas in model input, which can increase token costs.
 Restricted Cloudflare runners allow Gemini requests to
 `https://generativelanguage.googleapis.com`.
+
+To verify a CLI build, put its `agy` on PATH and run
+`TEST_AGY=1 node --test --test-name-pattern="real agy" test/agy-adapter.test.ts`
+from the checkout. The adapter runs the binary in a temporary home against
+loopback Gemini and MCP fixtures with synthetic credentials. The test checks
+tool denials, an allowed MCP call and a successful final response.
 
 The base image includes agy 1.5.30 for Linux amd64 and arm64. A separate
 build stage checks the archive SHA-256 before extraction. Only the executable
@@ -60,7 +73,8 @@ holds provider keys and MCP tokens outside the container. See the
   uses the minimal image on standard-1, independently of catalog edits.
 - **Docker Compose** maps the slug to a private HTTP(S) origin in
   `RUNNER_ENVIRONMENTS`. The image reference is descriptive here. Changing a
-  URL requires recreating the control plane. Configure resource limits and
+  URL requires recreating the control plane. Each stock runner shares a
+  separate network with the control plane. Configure resource limits and
   egress externally. **Compose does not enforce the HTTPS policy.**
 - **Local development** runs all stock profiles on the host. Hosted Managed
   Agents use their provider environment. The catalog check still applies to
@@ -103,16 +117,18 @@ USER node
 
 Save the following as `docker-compose.override.yml` at the repository root.
 Compose 2.17+ with BuildKit can supply the base directly from the minimal
-service build. Keep the runner port private.
+service build. Keep the runner port private. For a trusted custom runner
+that needs shell, also set `RUNNER_ALLOW_SHELL: "1"` on that service.
 
 ```yaml
 services:
   control-plane:
+    networks: [runner-data-net]
     environment:
       RUNNER_ENVIRONMENTS: minimal=http://runner-minimal:8080,data-py=http://runner-data:8080
   runner-data:
     init: true
-    networks: [runners]
+    networks: [runner-data-net]
     build:
       context: .
       dockerfile: examples/data-python/Dockerfile
@@ -120,6 +136,8 @@ services:
         agent-plane-runner-base:local: service:runner-minimal
     environment:
       RUNNER_SECRET: ${RUNNER_SECRET:?set in .env}
+networks:
+  runner-data-net: {}
 ```
 
 Run `docker compose up -d --build`. Register the environment once in the

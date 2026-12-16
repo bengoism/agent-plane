@@ -368,3 +368,25 @@ for (const sandbox of ["workspace-write", "danger-full-access"] as const) {
     assert(!existsSync(home) && !existsSync(cwd));
   });
 }
+
+test("an inherited stdout in a detached session cannot delay home cleanup beyond three seconds", async t => {
+  const { run, events } = await fixture(t, `
+    import { spawn } from "node:child_process";
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 8000)"],
+      { detached: true, stdio: ["ignore", "inherit", "ignore"] });
+    child.unref();
+    message(JSON.stringify({ pid: child.pid, home: process.env.HOME }));
+    ${complete}`);
+  const started = performance.now();
+  const result = await run();
+  const event = events.find(e => e.type === "text");
+  assert(event?.type === "text");
+  const { pid, home } = JSON.parse(event.text);
+  try {
+    assert.equal(result.outcome, "completed");
+    assert(performance.now() - started < 3000);
+    assert(!existsSync(home));
+  } finally {
+    try { process.kill(pid); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e; }
+  }
+});

@@ -13,16 +13,16 @@ import { Harness, runHarness, type HarnessAdapter } from "../src/runner/harness.
 import { CloudflareContainerHarnessLayer, egress, permits, runResponse, webhookStart, type ContainerBinding } from "../src/worker/container-harness.ts";
 
 const secret = crypto.randomUUID();
-const environment = { imageRef: "dev", egressMode: "restricted", resourceTier: "standard-2", allowedHosts: [] } as const;
+const environment = { allowShell: true, imageRef: "dev", egressMode: "restricted", resourceTier: "standard-2", allowedHosts: [] } as const;
 const config: RunConfig = { runId: "demo", model: "gpt-6.3-astra", harness: "codex",
   containerProfile: "dev", mcpServers: [], budget: { maxUsd: 1, softWarnUsd: 0.8, timeoutMs: 5000 }, prompt: "go" };
 
-async function setup(t: TestContext, run: HarnessAdapter["run"]) {
+async function setup(t: TestContext, run: HarnessAdapter["run"], shell = false) {
   const app = createContainerServer(secret, {
     agy: Layer.succeed(Harness, { kind: "agy", run }),
     codex: Layer.succeed(Harness, { kind: "codex", run }),
     "claude-sdk": Layer.succeed(Harness, { kind: "claude-sdk", run }),
-  });
+  }, false, shell);
   t.after(() => app.close());
   app.server.listen(0, "127.0.0.1");
   await once(app.server, "listening");
@@ -87,6 +87,7 @@ test("internal runner authenticates both POST routes and cancels a partially rec
   }
   const headers = { authorization: "Bearer " + secret };
   assert.equal((await fetch(runs, { method: "POST", headers, body: "{}" })).status, 400);
+  assert.equal((await fetch(runs, { method: "POST", headers, body: JSON.stringify({ ...config, allowShell: true }) })).status, 403);
   const partial = request(runs, { method: "POST", headers: { ...headers, expect: "100-continue" } });
   const received = once(partial, "continue");
   partial.flushHeaders();
@@ -129,14 +130,14 @@ test("Worker selects all three profiles and consumes normalized NDJSON plus mask
     emit({ runId, type: "text", text: "åäö", ts: "", seq: 1 });
     emit({ ...summary, type: "run.completed", ts: "", seq: 2 });
     return summary;
-  }));
+  }), true);
   for (const containerProfile of ["dev", "minimal", "browser-office"]) {
     const events: NormalizedRunEvent[] = [], trace: unknown[] = [];
     const harness = containerProfile === "dev" ? "codex" : containerProfile === "minimal" ? "agy" : "claude-sdk";
     const body: RunConfig = { ...config, harness, model: harness === "codex" ? config.model
       : harness === "agy" ? "gemini-4-neon-low" : "claude-sonnet-5-5",
       containerProfile, allowShell: containerProfile !== "minimal" };
-    const summary = await Effect.runPromise(runHarness({ config: body, environment: { ...environment, imageRef: body.containerProfile }, apiKey, trace: v => trace.push(v) }, e => events.push(e))
+    const summary = await Effect.runPromise(runHarness({ config: body, environment: { ...environment, imageRef: body.containerProfile, allowShell: !!body.allowShell }, apiKey, trace: v => trace.push(v) }, e => events.push(e))
       .pipe(Effect.provide(CloudflareContainerHarnessLayer(harness, env))));
     assert.equal(summary.outcome, "completed");
     assert.equal(events[0]?.type === "text" && events[0].text, "åäö");

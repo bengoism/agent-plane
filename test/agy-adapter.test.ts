@@ -72,7 +72,22 @@ test("agy isolates the turn, denies shell, closes stdin and injects MCP credenti
   const addr = server.address();
   assert(addr && typeof addr !== "string");
   const { config, apiKey, run, events, trace } = await fixture(t, `
+    import { execFileSync } from "node:child_process";
     assert.equal(process.cwd(),home);
+    assert(settings.permissions.deny.includes("download_url(*)"));
+    const cwd = home + "/.gemini/config";
+    const [group] = read(cwd + "/hooks.json").restricted.PreToolUse;
+    assert.equal(group.matcher, "*");
+    const decide = input => JSON.parse(execFileSync("sh", ["-c", group.hooks[0].command], { cwd, input })).decision;
+    const tool = (name, args) => decide(JSON.stringify({toolCall:{name,args}}));
+    for (const name of ["run_command","read_file","write_file","edit_file","run_workflow","search_web","schedule",
+      "invoke_subagent","define_subagent","manage_subagents","swarm","generate_image","read_url_content",
+      "browser_open","open_browser_url","download_url","unknown","mcp_other_ping",null]) assert.equal(tool(name),"deny");
+    assert.equal(decide("{"),"deny");
+    assert.equal(tool("call_mcp_tool",{ServerName:"other",ToolName:"ping"}),"deny");
+    assert.equal(tool("mcp_demo_ping"),"allow");
+    assert.equal(tool("call_mcp_tool",{ServerName:"demo",ToolName:"ping"}),"allow");
+    assert.equal(tool("finish"),"allow");
     assert.equal(settings.modelProvider, "gemini");
     assert(settings.permissions.deny.includes("command(*)") && settings.permissions.deny.includes("read_file(*)"));
     assert.deepEqual(readdirSync(dir).sort(),["mcp","settings.json"]);
@@ -110,6 +125,7 @@ test("agy uses the environment key in a separate shell workspace", async t => {
   const { config, apiKey, run, events } = await fixture(t, `
     assert.notEqual(process.cwd(), home);
     assert(!settings.permissions);
+    assert(!existsSync(home + "/.gemini/config/hooks.json"));
     assert.equal(settings.modelProvider, "gemini");
     finish(key);`);
   environment(t, "GEMINI_API_KEY", apiKey);
@@ -186,4 +202,70 @@ test("agy retains measured spend when the CLI cancels or fails with zero final c
     assert.deepEqual(events.filter(e => e.type === "error").map(e => e.message),
       status === "ERROR" ? ["Provider unavailable"] : []);
   }
+});
+
+test("agy masks secondary Google keys even without an exact secret match", async t => {
+  const { run, events, trace } = await fixture(t, 'finish("secondary AIza" + "a_9-b".repeat(7));');
+  assert.equal((await run()).outcome, "completed");
+  assert(events.some(e => e.type === "text" && e.text === "secondary [redacted]"));
+  assert(!JSON.stringify(trace).includes("AIza"));
+});
+
+// Exercise the installed CLI with deterministic Gemini responses and loopback MCP.
+test("real agy enforces the restricted tool policy", { skip: !process.env.TEST_AGY }, async t => {
+  const calls = [
+    { name: "schedule", args: { Prompt: "ok", DurationSeconds: 1 } },
+    { name: "search_web", args: { query: "example" } },
+    { name: "invoke_subagent", args: { TypeName: "self", Role: "test", Prompt: "ok" } },
+    { name: "run_command", args: { CommandLine: "echo ok", toolSummary: "test", WaitMsBeforeAsync: 100 } },
+    { name: "read_file", args: { Path: "example.txt" } },
+    { name: "write_file", args: { Path: "example.txt", Content: "ok" } },
+    { name: "edit_file", args: { Path: "example.txt", Target: "ok", Replacement: "test" } },
+    { name: "run_workflow", args: { Script: "print(1)" } },
+    { name: "mcp_demo_ping", args: { toolSummary: "ping" } },
+  ];
+  const replies: string[] = [];
+  let index = 0, pings = 0;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    if (req.url === "/mcp") {
+      if (req.method !== "POST") return res.writeHead(405).end();
+      const { id, method, params } = JSON.parse(body);
+      if (id === undefined) return res.writeHead(202).end();
+      if (method === "tools/call" && params.name === "ping") pings++;
+      const result = method === "initialize" ? { protocolVersion: params.protocolVersion,
+        serverInfo: { name: "demo", version: "1" }, capabilities: { tools: {} } }
+        : method === "tools/list" ? { tools: [{ name: "ping", description: "ping", inputSchema: { type: "object", properties: {} } }] }
+        : { content: [{ type: "text", text: "pong" }] };
+      return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    }
+    if (!req.url?.includes(":streamGenerateContent")) return res.writeHead(404).end();
+    if (index) replies.push(JSON.stringify(JSON.parse(body).contents.at(-1)));
+    const call = calls[index++];
+    const response = { candidates: [{ index: 0, finishReason: "STOP",
+      content: { role: "model", parts: [call ? { functionCall: call } : { text: "OK" }] } }],
+      usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 5, totalTokenCount: 205 } };
+    res.writeHead(200, { "content-type": "text/event-stream" }).end("data: " + JSON.stringify(response) + "\n\n");
+  });
+  t.after(() => server.close());
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert(address && typeof address !== "string");
+  const origin = "http://127.0.0.1:" + address.port;
+  const { dir, config, run } = await fixture(t, "");
+  await writeFile(join(dir, "agy.mjs"), `#!/bin/sh
+export GOOGLE_GEMINI_BASE_URL=${origin}
+exec agy "$@"
+`);
+  config.mcpServers = [{ name: "demo", url: origin + "/mcp", bearerToken: "test" }];
+  config.model = "gemini-4-carbon-low";
+  config.budget = { ...config.budget, timeoutMs: 20000 };
+  const result = await run();
+  for (const [i, { name }] of calls.slice(0, -1).entries()) {
+    assert.match(replies[i] ?? "", /Disabled by runner policy/, name + " " + replies[i]);
+  }
+  assert.equal(pings, 1);
+  assert.equal(result.outcome, "completed");
 });

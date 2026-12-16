@@ -49,7 +49,7 @@ const execute = Effect.fnUntraced(function*(ctx: RunContext, emit: Emit) {
   return { runId, outcome: "completed" as const, durationMs: 42, usage };
 });
 
-async function setup(t: TestContext, local = false, run: HarnessAdapter["run"] = execute) {
+async function setup(t: TestContext, local = false, run: HarnessAdapter["run"] = execute, limits?: Options["limits"]) {
   const directory = await mkdtemp(join(tmpdir(), "plane-test-"));
   const store = new LocalStore(directory);
   const blobs = new LocalBlobs(directory);
@@ -65,7 +65,7 @@ async function setup(t: TestContext, local = false, run: HarnessAdapter["run"] =
       providers: { codexByok: false, geminiByok: false, anthropicByok: false, anthropicManaged: false },
     }));
   }
-  const options: Options = { encryptionKey: key, allowLocalWebhooks: local,
+  const options: Options = { encryptionKey: key, allowLocalWebhooks: local, limits,
     platform: { codexApiKey: randomUUID(), anthropicApiKey: randomUUID() },
     adapters: { codex: Layer.succeed(Harness, { kind: "codex", run }) }, managed: Layer.succeed(Harness, managedAdapter),
     adminToken: local ? undefined : admin, localInspector: local };
@@ -515,7 +515,7 @@ test("SDK thread events and a safe API error cross the runner boundary, storage 
     },
     close() {},
   }));
-  const runner = createContainerServer(secret, { codex: options.adapters.codex!, "claude-sdk": sdk, agy: sdk });
+  const runner = createContainerServer(secret, { codex: options.adapters.codex!, "claude-sdk": sdk, agy: sdk }, false, true);
   t.after(() => runner.close());
   runner.server.listen(0, "127.0.0.1");
   await once(runner.server, "listening");
@@ -559,4 +559,68 @@ test("agy exposes its model catalog to the Inspector and assembles only main-thr
   const result = await (await call(path)).json();
   assert.equal(result.finalText, "first [redacted]");
   assert.equal(result.usage.costUsdNanos, usage.costUsdNanos);
+});
+
+test("oversized frames and accumulated UTF-8 traces end on a complete marker and reset each turn", async t => {
+  const { call, start, events, alpha } = await setup(t, false, ctx => Effect.sync(() => {
+    ctx.trace?.({ first: true });
+    if (ctx.config.prompt === "hello") {
+      ctx.trace?.({ text: "å".repeat(132000) });
+    } else {
+      for (let i = 0; i < 20; i++) ctx.trace?.({ text: "å".repeat(120000) });
+    }
+    ctx.trace?.({ last: true });
+    return { runId: ctx.config.runId, durationMs: 1, outcome: "completed" as const, usage: emptyUsage() };
+  }));
+  const path = await start();
+  const read = async () => gunzipSync(await (await call(path + "/trace")).arrayBuffer()).toString();
+  const marker = '{"truncated":true}\n';
+  await events(path);
+  const first = await read();
+  assert.equal(first, '{"first":true}\n' + marker);
+  assert.equal((await call(path + "/messages", alpha, { text: "again" })).status, 202);
+  await events(path);
+  const second = (await read()).slice(first.length);
+  assert(Buffer.byteLength(second) <= 2 * 1024 * 1024 && second.endsWith(marker));
+  assert.equal(second.trim().split("\n").map(line => JSON.parse(line)).length, 10);
+  assert.equal((await (await call(path)).json()).status, "completed");
+});
+
+test("turn limits cover simultaneous starts and follow-ups, with capacity restored on cancel", async t => {
+  const { call, start, events, alpha, beta } = await setup(t, false, execute, { project: 1, turns: 2, streams: 2 });
+  const done = await start();
+  await events(done);
+  const submit = () => call("/v1/runs", alpha, { ...spec, prompt: "wait" });
+  const responses = await Promise.all([submit(), submit()]);
+  assert.deepEqual(responses.map(r => r.status).sort(), [202, 429]);
+  const path = "/v1/runs/" + (await responses.find(r => r.ok)!.json()).runId;
+  const follow = () => call(done + "/messages", alpha, { text: "again" });
+  assert.equal((await follow()).status, 429);
+  await start({ ...spec, prompt: "wait" }, beta);
+  assert.equal((await call(path + "/cancel", alpha, {})).status, 202);
+  await events(path);
+  assert.equal((await follow()).status, 202);
+});
+
+test("global admission spans project gates and releases failed reservations", async t => {
+  const { call, store, alpha, beta } = await setup(t, false, execute, { project: 2, turns: 1, streams: 2 });
+  const create = store.create.bind(store);
+  store.create = () => Effect.fail(new StorageError());
+  assert.equal((await call("/v1/runs", alpha, spec)).status, 500);
+  store.create = create;
+  const responses = await Promise.all([alpha, beta].map(key => call("/v1/runs", key, { ...spec, prompt: "wait" })));
+  assert.deepEqual(responses.map(r => r.status).sort(), [202, 429]);
+  assert.equal((await Effect.runPromise(store.list({}))).length, 1);
+});
+
+test("SSE capacity covers admin streams and returns on disconnect and EOF", async t => {
+  const { call, start, events, alpha, admin } = await setup(t, false, execute, { project: 1, turns: 2, streams: 1 });
+  const path = await start({ ...spec, prompt: "wait" });
+  const stream = await call(path + "/events");
+  assert.equal(stream.status, 200);
+  assert.equal((await call(path.replace("/v1/", "/v1/admin/") + "/events", admin)).status, 429);
+  await stream.body!.cancel();
+  await call(path + "/cancel", alpha, {});
+  await events(path);
+  await events(path);
 });

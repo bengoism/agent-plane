@@ -20,6 +20,7 @@ test("workerd validates request options and runner container lifecycle", { timeo
     const run = (end: string, budget = 300_000) => Effect.tryPromise(async () =>
       (await worker.fetch(`/?end=${end}&budget=${budget}`)).json());
     const closed = { status: 200, inactivity: 360_000, destroyed: 1, waits: 1, cancelled: false, outcome: "done" };
+    assert.deepEqual(yield* run("trace"), { truncated: true });
     assert.deepEqual(yield* run("eof"), closed);
     assert.deepEqual(yield* run("error", 5_000), { ...closed, inactivity: 120_000, outcome: "error" });
     assert.deepEqual(yield* run("cancel", 86_400_000), { ...closed, inactivity: 21_600_000, cancelled: true });

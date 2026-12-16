@@ -87,7 +87,8 @@ test("Worker refuses ambiguous webhook targets, private addresses and mixed DNS 
     assert(await Effect.runPromise(Effect.isFailure(workerDestination(raw, publicDns))));
   }
   assert(await Effect.runPromise(Effect.isFailure(workerDestination(url, resolve([])))));
-  for (const ip of ["10.0.0.1", "169.254.169.254", "::ffff:7f00:1", "2001:0DB8::1", "fd00::1"]) {
+  for (const ip of ["10.0.0.1", "169.254.169.254", "::ffff:7f00:1", "2001:0DB8::1", "fd00::1",
+    "2606:4700::1%eth0", "0168.63.129.16", "168.63.129.16 ", "168.63.129.16", "08.8.8.8", "8.8.8.8 "]) {
     assert(await Effect.runPromise(Effect.isFailure(workerDestination(url, resolve(["8.8.8.8", ip])))));
   }
 });

@@ -6,7 +6,6 @@ x-runner: &runner
   init: true
   restart: unless-stopped
   stop_grace_period: 30s
-  networks: [runners]
   healthcheck:
     test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1))"]
     interval: 10s
@@ -48,7 +47,7 @@ services:
     build: *control-build
     restart: unless-stopped
     stop_grace_period: 1m
-    networks: [database, runners]
+    networks: [database, runner-minimal-net, runner-dev-net, runner-browser-net]
     depends_on:
       postgres:
         condition: service_healthy
@@ -66,6 +65,9 @@ services:
       RUNNER_SECRET: ${RUNNER_SECRET:?set in .env}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set in .env}
       RUNNER_ENVIRONMENTS: ${RUNNER_ENVIRONMENTS:-minimal=http://runner-minimal:8080}
+      MAX_ACTIVE_TURNS: ${MAX_ACTIVE_TURNS:-4}
+      MAX_PROJECT_TURNS: ${MAX_PROJECT_TURNS:-2}
+      MAX_SSE_STREAMS: ${MAX_SSE_STREAMS:-16}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       CODEX_API_KEY: ${CODEX_API_KEY:-}
@@ -73,6 +75,7 @@ services:
 
   runner-minimal:
     <<: *runner
+    networks: [runner-minimal-net]
     build:
       context: .
       dockerfile: containers/runner-base/Dockerfile
@@ -81,6 +84,7 @@ services:
 
   runner-dev:
     <<: *runner
+    networks: [runner-dev-net]
     profiles: ["dev"]
     build:
       context: .
@@ -88,10 +92,12 @@ services:
       additional_contexts:
         agent-plane-runner-base:local: service:runner-minimal
     environment:
+      RUNNER_ALLOW_SHELL: "1"
       RUNNER_SECRET: ${RUNNER_SECRET:?set in .env}
 
   runner-browser-office:
     <<: *runner
+    networks: [runner-browser-net]
     profiles: ["browser-office"]
     build:
       context: .
@@ -99,13 +105,16 @@ services:
       additional_contexts:
         agent-plane-runner-base:local: service:runner-minimal
     environment:
+      RUNNER_ALLOW_SHELL: "1"
       RUNNER_SECRET: ${RUNNER_SECRET:?set in .env}
 
 networks:
   database:
     internal: true
   # Private service ports with outbound access to providers and MCP servers.
-  runners: {}
+  runner-minimal-net: {}
+  runner-dev-net: {}
+  runner-browser-net: {}
 
 volumes:
   pgdata:

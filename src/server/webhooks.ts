@@ -19,6 +19,7 @@ for (const range of [
 
 export function publicAddress(ip: string) {
   // IPv6 global unicast only. Reject mapped, translation and tunnel prefixes.
+  if (ip.includes("%")) return false;
   if (isIP(ip) === 6) return /^[23][\da-f]{3}:/i.test(ip) && !blocked.check(ip, "ipv6");
   return isIP(ip) === 4 && !blocked.check(ip);
 }

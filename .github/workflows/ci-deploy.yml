@@ -35,6 +35,9 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npx wrangler deploy --dry-run --outdir dist
+        # The dry run pulls only public images. Ignore preconfigured registry credentials.
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/verify-docker
 
   # Job conditions cannot reference secrets. Pass only booleans, on main only.
   configured:

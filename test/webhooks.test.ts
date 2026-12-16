@@ -17,6 +17,7 @@ test("webhook destinations reject non-global IPv4/IPv6, mixed DNS answers and UR
   ]) await assert.rejects(Effect.runPromise(destination("https://" + host + "/")), WebhookSsrfError);
   await assert.rejects(Effect.runPromise(destination("http://8.8.8.8")), WebhookSsrfError);
   await assert.rejects(Effect.runPromise(destination("https://mixed.test", false, async () => ["8.8.8.8", "10.1.1.1"])), WebhookSsrfError);
+  assert(!publicAddress("2606:4700::1%eth0"));
   assert(publicAddress("2606:4700:4700::1111"));
   assert.equal((await Effect.runPromise(destination("https://public.test", false, async () => ["8.8.8.8"]))).address, "8.8.8.8");
 });

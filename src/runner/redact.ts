@@ -7,6 +7,7 @@ export function mask(text: string, secrets: readonly string[]) {
   for (const pattern of [
     /(?:authorization|x-api-key|api[-_ ]?key|access[-_ ]?token|secret|password)["']?\s*[:=]\s*[^\r\n]+/gi,
     /bearer\s+[^\s"']+/gi,
+    /AIza[\w-]{35}/g,
     /(?:ap_live_|(?<![a-z0-9])[a-z0-9]+_run_|sk-|ah_proj_|whsec_|gh[pousr]_)[\w.+/~=-]+/gi,
     /https?:\/\/[^\s"'?]+\?[^\s"']+/gi,
     /data:image\/[\w.+-]+;base64,[\w+/=-]+|[\w+\/=-]{256,}/gi,

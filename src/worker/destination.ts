@@ -15,14 +15,15 @@ function publicIp(value: string) {
     return !!host && /^\[[23][\da-f]{3}:/i.test(host) &&
       !/^\[(?:2001:(?:[\da-f]{1,2}|1[\da-f]{2}|db8|):|2002:|3fff:)/i.test(host);
   }
+  if (!/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(value)) return false;
   const parts = value.split(".").map(Number);
-  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  const [a, b, c] = parts as [number, number, number, number];
+  if (parts.some(n => n > 255)) return false;
+  const [a, b, c, d] = parts as [number, number, number, number];
   return a !== 0 && a !== 10 && a !== 127 && a < 224 && !(a === 100 && b >= 64 && b < 128) &&
     !(a === 169 && b === 254) && !(a === 172 && b >= 16 && b < 32) &&
     !(a === 192 && (b === 168 || (b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99))) &&
     !(a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) &&
-    !(a === 203 && b === 0 && c === 113) && value !== "168.63.129.16";
+    !(a === 203 && b === 0 && c === 113) && !(a === 168 && b === 63 && c === 129 && d === 16);
 }
 
 export const workerDestination = (raw: string, resolve = fetch) => Effect.tryPromise({

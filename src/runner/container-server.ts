@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { Effect, Fiber, Layer, ManagedRuntime, Schema as S } from "effect";
 import { decode, RunContract } from "../contracts/index.ts";
 import { PayloadTooLargeError, ValidationError } from "../errors.ts";
+import { traceFrameBytes } from "../contracts/stream.ts";
 import { publicAddress, sendPinned } from "../server/webhooks.ts";
 import { AgyHarnessAdapter } from "./agy-adapter.ts";
 import { CodexHarnessAdapter } from "./codex-adapter.ts";
@@ -33,7 +34,8 @@ export const relay = Effect.fnUntraced(function*(input: unknown, send: typeof se
 // Standard containers block the nested user namespaces required by bubblewrap.
 const containerRegistry = { ...registry, agy: AgyHarnessAdapter.layer("agy", false), codex: CodexHarnessAdapter.layer("codex", "danger-full-access") };
 
-export function createContainerServer(secret: string, adapters: HarnessRegistry = containerRegistry, webhookOnly = false) {
+export function createContainerServer(secret: string, adapters: HarnessRegistry = containerRegistry, webhookOnly = false,
+  allowShellEnabled = false) {
   if (!secret) throw new Error("Missing runner credential");
   const expected = digest("Bearer " + secret);
   const runtime = ManagedRuntime.make(Layer.empty);
@@ -86,6 +88,7 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
     receiving.delete(pending);
     if (input._tag === "Failure" || input.value.harness === "anthropic-managed") return res.writeHead(400).end();
     const config = input.value;
+    if (config.allowShell && !allowShellEnabled) return res.writeHead(403).end();
     const { runId } = config;
     if (early.has(turn + ":" + runId) || pending.cancelled.has(runId) || active.has(runId) || closing || res.destroyed) {
       return res.writeHead(409).end();
@@ -103,7 +106,11 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
       res.write(JSON.stringify(value) + "\n");
     };
     const fiber = runtime.runFork(runHarness({ config, secrets, apiKey,
-      trace: raw => write({ trace: redact(raw, secrets) }),
+      trace: raw => {
+        // Drop oversized records before they enter the coordinator's NDJSON decoder.
+        const trace = redact(raw, secrets);
+        write({ trace: Buffer.byteLength(JSON.stringify(trace)) + 1 > traceFrameBytes ? { truncated: true } : trace });
+      },
     }, write).pipe(Effect.provide(layer), Effect.asVoid, Effect.catchCause(() => Effect.void)));
     active.set(runId, { turn, fiber });
     res.once("close", () => { if (!res.writableFinished) runtime.runFork(Fiber.interrupt(fiber)); });
@@ -123,7 +130,8 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const app = createContainerServer(process.env.RUNNER_SECRET ?? "", containerRegistry, process.env.WEBHOOK_ONLY === "1");
+  const app = createContainerServer(process.env.RUNNER_SECRET ?? "", containerRegistry,
+    process.env.WEBHOOK_ONLY === "1", process.env.RUNNER_ALLOW_SHELL === "1");
   app.server.listen(8080, "0.0.0.0");
   process.once("SIGTERM", app.close);
   process.once("SIGINT", app.close);
