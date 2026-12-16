@@ -17,8 +17,10 @@ export class TraceBuffer {
 
   append(raw: unknown, secrets: readonly string[]) {
     if (this.full) return;
-    if (Buffer.byteLength(JSON.stringify(raw)) + 1 > frameBytes) return this.truncate();
-    const line = JSON.stringify(redact(raw, secrets)) + "\n";
+    const encoded = JSON.stringify(raw) + "\n";
+    if (Buffer.byteLength(encoded) > frameBytes) return this.truncate();
+    // A secret may overlap the marker key. Only this whole fixed record is public.
+    const line = encoded === truncated ? truncated : JSON.stringify(redact(raw, secrets)) + "\n";
     const bytes = Buffer.byteLength(line);
     if (bytes > frameBytes || this.length + bytes + truncated.length > this.limit) return this.truncate();
     this.write(line, bytes);

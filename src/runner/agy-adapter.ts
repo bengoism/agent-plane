@@ -23,7 +23,7 @@ const login = S.decodeUnknownSync(S.fromJsonString(S.Struct({
 const toolPolicy = {
   restricted: { PreToolUse: [{ matcher: "*", hooks: [{
     type: "command",
-    command: `if node ./allow-tool.cjs; then echo '{"decision":"allow"}'; else echo '{"decision":"deny","reason":"Disabled by runner policy"}'; fi`,
+    command: `if [ "$(node ./allow-tool.cjs)" = allow ]; then echo '{"decision":"allow"}'; else echo '{"decision":"deny","reason":"Disabled by runner policy"}'; fi`,
   }] }] },
 };
 
@@ -120,7 +120,7 @@ const name = toolCall?.name;
 const allowed = typeof name === "string" && (name === "finish" ||
   servers.some(server => name.startsWith("mcp_" + server + "_") && name.length > server.length + 5) ||
   (name === "call_mcp_tool" && servers.includes(toolCall.args?.ServerName) && typeof toolCall.args?.ToolName === "string"));
-process.exitCode = allowed ? 0 : 1;
+if (allowed) process.stdout.write("allow");
 `, options);
           }
           if (mcpServers.length) {

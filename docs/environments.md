@@ -117,7 +117,8 @@ USER node
 
 Save the following as `docker-compose.override.yml` at the repository root.
 Compose 2.17+ with BuildKit can supply the base directly from the minimal
-service build. Keep the runner port private.
+service build. Keep the runner port private. For a trusted custom runner
+that needs shell, also set `RUNNER_ALLOW_SHELL: "1"` on that service.
 
 ```yaml
 services:
@@ -135,7 +136,6 @@ services:
         agent-plane-runner-base:local: service:runner-minimal
     environment:
       RUNNER_SECRET: ${RUNNER_SECRET:?set in .env}
-      RUNNER_ALLOW_SHELL: "1"
 networks:
   runner-data-net: {}
 ```

@@ -110,9 +110,14 @@ test("Postgres directory, atomic cursor, usage, eval, cleanup and RLS under a no
 
 test("R2 verifies and masks gzip members, handles misses, deletion and rejected writes", async () => {
   const files = new Map<string, Uint8Array>();
+  let cancelled = 0, reads = 0;
   const bucket: Bucket = {
     async put(k, v) { files.set(k, v); },
-    async get(k) { return files.has(k) ? { size: files.get(k)!.length, async arrayBuffer() { return Uint8Array.from(files.get(k)!).buffer; } } : null; },
+    async get(k) {
+      const file = files.get(k);
+      return file ? { size: file.length, body: { async cancel() { cancelled++; } },
+        async arrayBuffer() { reads++; return Uint8Array.from(file).buffer; } } : null;
+    },
     async delete(k) { files.delete(k); },
   };
   const key = "a/run/raw.ndjson.gz";
@@ -133,8 +138,16 @@ test("R2 verifies and masks gzip members, handles misses, deletion and rejected 
     const merged = gunzipSync((yield* store.get(key))!);
     assert(merged.length <= 4 * 1024 * 1024);
     assert(merged.toString().endsWith('{"truncated":true}\n'));
+    const marker = '{"truncated":true}\n';
+    yield* store.put(key, gzipSync(marker + '{"truncated":true,"text":"a"}\n'), ["a"]);
+    const masked = gunzipSync((yield* store.get(key))!).toString();
+    assert(masked.startsWith(marker));
+    assert(!masked.includes('"a"'));
+    const before = reads;
     files.set(key, Buffer.alloc(6 * 1024 * 1024));
     assert.deepEqual(JSON.parse(gunzipSync((yield* store.get(key))!).toString()), { truncated: true });
+    assert.equal(cancelled, 1);
+    assert.equal(reads, before);
     assert(yield* Effect.isFailure(store.put(key, gzipSync("bad"))));
     assert(yield* Effect.isFailure(store.get("../bad")));
     assert(store instanceof R2BlobStore);
@@ -160,7 +173,7 @@ test("Fetch → SDK → PG/R2 handles auth rotation, multi-turn totals, Last-Eve
     async put(key, value) { files.set(key, value); },
     async get(key) {
       const file = files.get(key);
-      return file ? { size: file.length, arrayBuffer: async () => Uint8Array.from(file).buffer } : null;
+      return file ? { size: file.length, body: { async cancel() {} }, arrayBuffer: async () => Uint8Array.from(file).buffer } : null;
     },
     async delete(key) { files.delete(key); },
   });

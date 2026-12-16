@@ -5,7 +5,7 @@ import { frameBytes, TraceBuffer, truncated, turnBytes } from "./trace.ts";
 import { TraceBlobStore } from "./index.ts";
 
 export interface Bucket {
-  get(key: string): Promise<{ size: number; arrayBuffer(): Promise<ArrayBuffer> } | null>;
+  get(key: string): Promise<{ size: number; body: { cancel(): Promise<void> }; arrayBuffer(): Promise<ArrayBuffer> } | null>;
   put(key: string, value: Uint8Array, options: { httpMetadata: { contentType: string } }): Promise<unknown>;
   delete(key: string): Promise<void>;
 }
@@ -52,7 +52,10 @@ export class R2BlobStore implements TraceBlobStore {
   get(key: string) {
     return operation(key, async () => {
       const result = await this.bucket.get(key);
-      if (result && result.size > storedBytes + overhead) return gzipSync(truncated);
+      if (result && result.size > storedBytes + overhead) {
+        await result.body.cancel();
+        return gzipSync(truncated);
+      }
       if (result) return new Uint8Array(await result.arrayBuffer());
     });
   }

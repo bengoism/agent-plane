@@ -614,11 +614,11 @@ test("global admission spans project gates and releases failed reservations", as
 });
 
 test("SSE capacity covers admin streams and returns on disconnect and EOF", async t => {
-  const { call, start, events, alpha } = await setup(t, false, execute, { project: 1, turns: 2, streams: 1 });
+  const { call, start, events, alpha, admin } = await setup(t, false, execute, { project: 1, turns: 2, streams: 1 });
   const path = await start({ ...spec, prompt: "wait" });
   const stream = await call(path + "/events");
   assert.equal(stream.status, 200);
-  assert.equal((await call(path.replace("/v1/", "/v1/admin/") + "/events", secrets[1])).status, 429);
+  assert.equal((await call(path.replace("/v1/", "/v1/admin/") + "/events", admin)).status, 429);
   await stream.body!.cancel();
   await call(path + "/cancel", alpha, {});
   await events(path);
