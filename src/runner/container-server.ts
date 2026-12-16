@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { Effect, Fiber, Layer, ManagedRuntime, Schema as S } from "effect";
 import { decode, RunContract } from "../contracts/index.ts";
 import { PayloadTooLargeError, ValidationError } from "../errors.ts";
-import { frameBytes } from "../storage/trace.ts";
+import { traceFrameBytes } from "../contracts/stream.ts";
 import { publicAddress, sendPinned } from "../server/webhooks.ts";
 import { AgyHarnessAdapter } from "./agy-adapter.ts";
 import { CodexHarnessAdapter } from "./codex-adapter.ts";
@@ -109,7 +109,7 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
       trace: raw => {
         // Drop oversized records before they enter the coordinator's NDJSON decoder.
         const trace = redact(raw, secrets);
-        write({ trace: Buffer.byteLength(JSON.stringify(trace)) + 1 > frameBytes ? { truncated: true } : trace });
+        write({ trace: Buffer.byteLength(JSON.stringify(trace)) + 1 > traceFrameBytes ? { truncated: true } : trace });
       },
     }, write).pipe(Effect.provide(layer), Effect.asVoid, Effect.catchCause(() => Effect.void)));
     active.set(runId, { turn, fiber });

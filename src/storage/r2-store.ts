@@ -1,7 +1,8 @@
 import { gunzipSync, gzipSync } from "node:zlib";
 import { Effect, Layer } from "effect";
 import { StorageError } from "../errors.ts";
-import { frameBytes, TraceBuffer, truncated, turnBytes } from "./trace.ts";
+import { traceFrameBytes } from "../contracts/stream.ts";
+import { TraceBuffer, truncated, turnBytes } from "./trace.ts";
 import { TraceBlobStore } from "./index.ts";
 
 export interface Bucket {
@@ -38,7 +39,7 @@ function cleanTrace(data: Uint8Array, secrets: readonly string[]) {
   for (let start = 0; start < raw.length && !clean.full;) {
     const newline = raw.indexOf(10, start);
     const end = newline < 0 ? raw.length : newline;
-    if (end - start + 1 > frameBytes) clean.truncate();
+    if (end - start + 1 > traceFrameBytes) clean.truncate();
     else if (end > start) clean.append(JSON.parse(raw.toString("utf8", start, end)), secrets);
     start = end + 1;
   }

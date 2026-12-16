@@ -1,7 +1,7 @@
 import { gzipSync } from "node:zlib";
+import { traceFrameBytes } from "../contracts/stream.ts";
 import { redact } from "../runner/redact.ts";
 
-export const frameBytes = 256 * 1024;
 export const turnBytes = 2 * 1024 * 1024;
 export const truncated = '{"truncated":true}\n';
 
@@ -18,11 +18,11 @@ export class TraceBuffer {
   append(raw: unknown, secrets: readonly string[]) {
     if (this.full) return;
     const encoded = JSON.stringify(raw) + "\n";
-    if (Buffer.byteLength(encoded) > frameBytes) return this.truncate();
+    if (Buffer.byteLength(encoded) > traceFrameBytes) return this.truncate();
     // A secret may overlap the marker key. Only this whole fixed record is public.
     const line = encoded === truncated ? truncated : JSON.stringify(redact(raw, secrets)) + "\n";
     const bytes = Buffer.byteLength(line);
-    if (bytes > frameBytes || this.length + bytes + truncated.length > this.limit) return this.truncate();
+    if (bytes > traceFrameBytes || this.length + bytes + truncated.length > this.limit) return this.truncate();
     this.write(line, bytes);
   }
 

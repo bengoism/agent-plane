@@ -1,6 +1,8 @@
 import { Schema as S } from "effect";
 import { RunContract } from "./index.ts";
 
+export const traceFrameBytes = 256 * 1024;
+
 const n = S.Int.check(S.isGreaterThanOrEqualTo(0));
 const usage = S.Struct({ inputTokens: n, cachedInputTokens: n, cacheWriteInputTokens: n, outputTokens: n, costUsdNanos: n });
 const scoped = { parentCallId: S.optionalKey(S.String) };
