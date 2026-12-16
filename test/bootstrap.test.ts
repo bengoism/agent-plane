@@ -175,17 +175,30 @@ test("backend rekeys both project fields and authenticates runs, signed hooks an
   project.providerKeysEnc = await Effect.runPromise(seal(old, project.id, "provider_keys", JSON.stringify({ codexApiKey: provider })));
   assert(await Effect.runPromise(store.saveProject(project)));
   const before = await read();
-  const run = (raw: string, dry = false) => Effect.runPromise(rekey(database, raw, dry));
+  const run = (raw: string, ...args: string[]) => Effect.runPromise(rekey(database, { ENCRYPTION_KEY: raw }, args));
   await assert.rejects(run(primary), /Rekey failed/);
-  assert.deepEqual(await run(ring, true), ["Projects scanned: 2. Fields scanned: 3. Would re-encrypt: 3. Already current: 0."]);
+  await assert.rejects(run(ring, "--dry"), /Usage/);
+  const preview = ["Projects scanned: 2. Fields scanned: 3. Would re-encrypt: 3. Already current: 0."];
+  assert.deepEqual(await run(ring, "--dry-run"), preview);
+  assert.deepEqual(await Effect.runPromise(rekey(database, { ENCRYPTION_KEY: ring, npm_config_dry_run: "true" }, [])), preview);
   assert.deepEqual(await read(), before);
   assert.deepEqual(await run(ring), ["Projects scanned: 2. Fields scanned: 3. Re-encrypted: 3. Already current: 0."]);
   const after = await read();
   assert(!await Effect.runPromise(store.saveProject(before[0]!)));
   assert.deepEqual(await run(ring), ["Projects scanned: 2. Fields scanned: 3. Re-encrypted: 0. Already current: 3."]);
   assert.deepEqual(await run(primary), await run(ring));
-  await assert.rejects(run("k2:" + randomSecret().toString("hex"), true), /Rekey failed/);
+  await assert.rejects(run("k2:" + randomSecret().toString("hex"), "--dry-run"), /Rekey failed/);
   assert.deepEqual(await read(), after);
+
+  // A partial rotation must preserve an already current field byte for byte.
+  const previous = await Effect.runPromise(encryptionKey("k1:" + env.ENCRYPTION_KEY));
+  const webhookSecretEnc = await Effect.runPromise(seal(previous, project.id, "webhook_secret", env.PROJECT_ALPHA_WEBHOOK_SECRET!));
+  assert(await Effect.runPromise(store.saveProject({ ...after[0]!, webhookSecretEnc })));
+  const mixed = await read();
+  await assert.rejects(run(primary), /Rekey failed/);
+  assert.deepEqual(await read(), mixed);
+  assert.deepEqual(await run(ring), ["Projects scanned: 2. Fields scanned: 3. Re-encrypted: 1. Already current: 2."]);
+  assert.deepEqual((await read())[0]!.providerKeysEnc, after[0]!.providerKeysEnc);
 
   const used: string[] = [], signatures: boolean[] = [];
   const adapter = Layer.succeed(Harness, {

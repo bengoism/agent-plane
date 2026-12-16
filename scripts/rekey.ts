@@ -5,8 +5,15 @@ import { encryptionKey, reencrypt } from "../src/storage/crypto.ts";
 import type { MigrationDatabase } from "../src/storage/migrate.ts";
 import { runCli } from "./migrate.ts";
 
-export const rekey = Effect.fnUntraced(function*(database: MigrationDatabase, raw: string, dryRun = false) {
-  const ring = yield* encryptionKey(raw).pipe(Effect.mapError(() => new ProvisionError({ message: "Invalid ENCRYPTION_KEY" })));
+export const rekey = Effect.fnUntraced(function*(database: MigrationDatabase, env: NodeJS.ProcessEnv, args: string[]) {
+  const { values } = yield* Effect.try({
+    try: () => parseArgs({ args, options: { "dry-run": { type: "boolean" } } }),
+    catch: () => new ProvisionError({ message: "Usage: npm run db:rekey [-- --dry-run]" }),
+  });
+  // Without npm's "--" separator, npm consumes --dry-run as its own option.
+  const dryRun = values["dry-run"] || env.npm_config_dry_run === "true";
+  const ring = yield* encryptionKey(env.ENCRYPTION_KEY ?? "").pipe(
+    Effect.mapError(() => new ProvisionError({ message: "Invalid ENCRYPTION_KEY" })));
   if (!ring.primary) return yield* new ProvisionError({ message: "Set a named primary in ENCRYPTION_KEY" });
   let cursor: string | undefined;
   let projects = 0, fields = 0, changed = 0;
@@ -52,8 +59,5 @@ export const rekey = Effect.fnUntraced(function*(database: MigrationDatabase, ra
 });
 
 if (import.meta.main) {
-  await runCli(db => {
-    const { values } = parseArgs({ options: { "dry-run": { type: "boolean" } } });
-    return rekey(db, process.env.ENCRYPTION_KEY ?? "", values["dry-run"]);
-  }, "DATABASE_URL");
+  await runCli(db => rekey(db, process.env, process.argv.slice(2)), "DATABASE_URL");
 }
