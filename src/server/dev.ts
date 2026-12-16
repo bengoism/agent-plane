@@ -23,7 +23,7 @@ await Effect.runPromise(Effect.gen(function*() {
 
 const app = await createControlServer({
   encryptionKey: key, adapters: registry, adminToken: env.ADMIN_TOKEN,
-  platform: { codexApiKey: env.CODEX_API_KEY, anthropicApiKey: env.ANTHROPIC_API_KEY },
+  platform: { codexApiKey: env.CODEX_API_KEY, anthropicApiKey: env.ANTHROPIC_API_KEY, geminiApiKey: env.GEMINI_API_KEY },
 }, storage);
 app.server.listen(Number(env.PORT ?? 8787), "127.0.0.1", () => {
   const address = app.server.address();

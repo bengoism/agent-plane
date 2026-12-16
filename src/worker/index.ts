@@ -20,6 +20,7 @@ interface Env extends Bindings {
   ENCRYPTION_KEY: string;
   ANTHROPIC_API_KEY?: string;
   CODEX_API_KEY?: string;
+  GEMINI_API_KEY?: string;
 }
 
 async function initialize(env: Env) {
@@ -28,8 +29,9 @@ async function initialize(env: Env) {
   const storage = Layer.merge(PgStoreLayer(env.HYPERDRIVE.connectionString), R2BlobStoreLayer(env.TRACES_BUCKET));
   return createFetchHandler({
     encryptionKey: key, adminToken: env.ADMIN_TOKEN,
-    platform: { codexApiKey: env.CODEX_API_KEY, anthropicApiKey: env.ANTHROPIC_API_KEY },
+    platform: { codexApiKey: env.CODEX_API_KEY, anthropicApiKey: env.ANTHROPIC_API_KEY, geminiApiKey: env.GEMINI_API_KEY },
     adapters: {
+      agy: CloudflareContainerHarnessLayer("agy", env),
       codex: CloudflareContainerHarnessLayer("codex", env),
       "claude-sdk": CloudflareContainerHarnessLayer("claude-sdk", env),
     },

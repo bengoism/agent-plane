@@ -46,11 +46,13 @@ function config(env: NodeJS.ProcessEnv) {
       adminToken: token("ADMIN_TOKEN"), localInspector: false,
       publicOrigin: env.PUBLIC_ORIGIN ? publicOrigin() : undefined,
       platform: {
+        geminiApiKey: env.GEMINI_API_KEY ? token("GEMINI_API_KEY") : undefined,
         codexApiKey: env.CODEX_API_KEY ? token("CODEX_API_KEY") : undefined,
         anthropicApiKey: env.ANTHROPIC_API_KEY ? token("ANTHROPIC_API_KEY") : undefined,
       },
       runnerAvailable: ({ slug }: Environment) => Object.hasOwn(origins, slug),
       adapters: {
+        agy: HttpContainerHarnessLayer("agy", transport),
         codex: HttpContainerHarnessLayer("codex", transport),
         "claude-sdk": HttpContainerHarnessLayer("claude-sdk", transport),
       },

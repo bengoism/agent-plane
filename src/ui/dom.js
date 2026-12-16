@@ -58,3 +58,35 @@ export async function copy(value, target) {
     target.textContent = "Copied";
   } catch { target.textContent = "Select and copy manually"; }
 }
+
+export function openDialog(title, signal) {
+  const dialog = el("dialog");
+  const heading = el("h2", title);
+  heading.id = "dialog-title";
+  dialog.setAttribute("aria-labelledby", heading.id);
+  dialog.append(heading);
+  function clear() {
+    signal.removeEventListener("abort", clear);
+    dialog.onclose = null;
+    dialog.replaceChildren();
+    dialog.remove();
+  }
+  dialog.onclose = clear;
+  signal.addEventListener("abort", clear, { once: true });
+  document.body.append(dialog);
+  return dialog;
+}
+
+export function fields(form) {
+  return function field(key, label, value, type = "text", values) {
+    const wrap = el("label", label);
+    const input = el(values ? "select" : type === "textarea" ? "textarea" : "input");
+    if (values) input.append(...values.map(v => new Option(v, v)));
+    else if (type !== "textarea") input.type = type;
+    input.name = key;
+    input.value = value ?? "";
+    wrap.append(input);
+    form.append(wrap);
+    return input;
+  };
+}

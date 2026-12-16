@@ -55,7 +55,7 @@ export interface ProjectRecord {
   webhookUrl: string | null;
   webhookSecretEnc: Buffer | null;
   providerKeysEnc: Buffer | null;
-  providers: { codexByok: boolean; anthropicByok: boolean; anthropicManaged: boolean };
+  providers: { codexByok: boolean; geminiByok: boolean; anthropicByok: boolean; anthropicManaged: boolean };
   monthlyBudgetNanos: number | null;
   monthSpendNanos: number;
   createdAt: string;

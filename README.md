@@ -1,15 +1,15 @@
 # agent-plane
 
-Run Codex, Claude Agent SDK and Anthropic Managed Agents behind one HTTP API.
+Run Codex, Antigravity CLI, Claude Agent SDK and Anthropic Managed Agents behind one HTTP API.
 Send the same task to two harnesses, then compare their answers, tool calls,
 latency and cost in the built-in Run Inspector.
 
 ## Why agent-plane?
 
-- **One run API.** Switch between Codex, Claude Agent SDK and optional hosted
+- **One run API.** Switch between Codex, Antigravity CLI, Claude Agent SDK and optional hosted
   Managed Agents without changing how you stream events or cancel a run.
-- **Private MCP credentials.** A loopback proxy injects bearer tokens for Codex
-  and Claude SDK. The runner keeps those tokens out of child environments,
+- **Private MCP credentials.** A loopback proxy injects bearer tokens for Codex,
+  Antigravity CLI and Claude SDK. The runner keeps those tokens out of child environments,
   config files and container filesystems.
 - **Self-service projects.** Create tenants, bring your own provider keys
   (encrypted with AES-256-GCM), rotate credentials and set UTC monthly limits.
@@ -48,8 +48,8 @@ spend against its limit, rotate credentials and manage runner environments.
 ## Get started
 
 Docker Compose starts the Node API, Run Inspector, PostgreSQL 17 with row-level
-security (RLS) and a private `minimal` runner. The runner includes **Codex CLI**
-and **Claude Agent SDK**. You don't need Node.js or Codex on the host.
+security (RLS) and a private `minimal` runner. The runner includes **Codex CLI**,
+**Antigravity CLI** and **Claude Agent SDK**. You don't need Node.js or Codex on the host.
 
 1. In a fresh checkout with Docker Compose v2 and OpenSSL, create a private config.
 
@@ -93,6 +93,13 @@ A `202` response includes a `runId`. To try Codex in the same container, add a
 Codex API key to the project and repeat with `"harness":"codex","model":"gpt-6.3-astra"`.
 Keep `evalGroupId` set to `hello` and compare both runs in **Runs**.
 
+To try **Antigravity CLI**, set a Gemini API key in **Projects** or supply
+`GEMINI_API_KEY` as a platform default. Choose **Runs → New run**, enter the
+project key and select `agy` with `gemini-4-hydrogen-low`. The form submits
+one billable request using the project’s environment. The same fields work
+in the JSON above. See [all Gemini 4 model IDs](docs/architecture.md#run-api)
+and [metering limits](docs/metering.md#antigravity-cli).
+
 **Local dev without Docker** requires Linux and Node.js 22.18+.
 [Export the required secrets](docs/architecture.md#local-control-plane), then run
 `npm ci && npm test && npm run dev`. SQLite and traces live in `.agent-plane/`.
@@ -126,7 +133,7 @@ Client or Inspector
    One coordinator per database
         +-- snapshots and events  -> SQLite or PostgreSQL
         +-- compressed traces     -> local files or R2
-        +-- Codex / Claude SDK    -> Node or private HTTP runner :8080
+        +-- Codex / agy / Claude SDK -> Node or private HTTP runner :8080
         +-- Managed Agents        -> Anthropic API
 ```
 
@@ -136,7 +143,7 @@ Client or Inspector
 | Database | Standard PostgreSQL with native RLS (Neon, Supabase, RDS, self-hosted) or local SQLite |
 | Traces | Local disk volume or Cloudflare R2. Implement the `Bucket` interface for S3 or MinIO. |
 | Sandboxes | Private Docker runners (Compose for trusted hosts and workloads), Cloudflare Containers (microVMs) or custom Firecracker, Fly or Kata runners over the shared HTTP protocol on `:8080` |
-| Harnesses | Codex CLI, Claude Agent SDK and optional Anthropic Managed Agents behind one `Harness` contract |
+| Harnesses | Codex CLI, Antigravity CLI, Claude Agent SDK and optional Anthropic Managed Agents behind one `Harness` contract |
 
 See [how to wire your own storage and runner adapters](docs/architecture.md#self-hosting-outside-cloudflare).
 

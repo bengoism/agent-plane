@@ -33,6 +33,7 @@ export async function database() {
     [{ profile: "studio-heavy", enabled: false }]);
   await db.exec("DELETE FROM agent_runs WHERE trace_blob_key='legacy'");
   await db.exec(await readFile("migrations/0005_environment_shell.sql", "utf8"));
+  await db.exec(await readFile("migrations/0006_agy_harness.sql", "utf8"));
   await db.exec("SET SESSION AUTHORIZATION backend");
   const transact: Transaction = work => Effect.tryPromise({
     try: () => db.transaction(tx => work(async (sql, params) => (await tx.query<Record<string, unknown>>(sql, params)).rows)),

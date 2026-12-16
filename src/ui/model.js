@@ -1,7 +1,7 @@
 import { money, parse, pct } from "./format.js";
 
 const families = new Map([
-  ["bash", "bash"], ["command_execution", "bash"], ["read", "read"], ["grep", "read"], ["glob", "read"],
+  ["bash", "bash"], ["run_command", "bash"], ["command_execution", "bash"], ["read", "read"], ["grep", "read"], ["glob", "read"],
   ["edit", "edit"], ["write", "edit"], ["multiedit", "edit"],
 ]);
 const labels = new Map([["bash", "commands"], ["read", "reads"], ["edit", "edits"], ["mcp", "MCP calls"]]);
@@ -14,9 +14,9 @@ function toolInfo(event) {
   const name = tool.toLowerCase();
   const family = server ? "mcp" : families.get(name) || name;
   const input = parse(event.payload);
-  const title = server ? server + " · " + tool : firstText(input?.command, input?.pattern, input?.file_path,
+  const title = server ? server + " · " + tool : firstText(input?.command, input?.CommandLine, input?.pattern, input?.file_path,
     input?.path, input, tool);
-  return { family, tool, server, title, input, kind: server ? "mcp" : name === "command_execution" ? "bash" : name };
+  return { family, tool, server, title, input, kind: server ? "mcp" : family === "bash" ? "bash" : name };
 }
 
 function group(steps) {

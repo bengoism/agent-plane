@@ -120,10 +120,12 @@ export class CodexHarnessAdapter implements HarnessAdapter {
         settings.push('mcp_servers.' + server.name + '={url="' + proxy.url + '",required=true}');
       }
       yield* io(() => writeFile(join(home, "config.toml"), settings.join("\n"), { flag: "wx", mode: 0o600 }));
-      yield* execute(executable, [...args, "-"], directories, prompt, Scope.close(proxies, Exit.void), line => {
+      const env = { ...directories.env, CODEX_API_KEY: ctx.apiKey ?? process.env.CODEX_API_KEY,
+        CODEX_HOME: home, OTEL_BLRP_SCHEDULE_DELAY: "50" };
+      yield* execute(executable, [...args, "-"], { ...directories, env }, prompt, Scope.close(proxies, Exit.void), line => {
         if (ctx.trace) ctx.trace(redact(JSON.parse(line), secrets));
         parse(line);
-      }, ctx.apiKey);
+      });
       const total = turn;
       if (!total) return yield* new HarnessError();
       if (total.inputTokens > 272_000) {

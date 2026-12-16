@@ -100,7 +100,7 @@ async function exercise(t: TestContext, source?: Transaction | string) {
   const dir = await mkdtemp(join(tmpdir(), "projects-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const key = await Effect.runPromise(encryptionKey(randomSecret().toString("hex")));
-  const platform: { codexApiKey?: string } = {};
+  const platform: { codexApiKey?: string; geminiApiKey?: string } = {};
   const provider = crypto.randomUUID(), replacement = crypto.randomUUID(), fallback = crypto.randomUUID();
   const used: string[] = [];
   const modes: string[] = [];
@@ -119,7 +119,7 @@ async function exercise(t: TestContext, source?: Transaction | string) {
     }),
   });
   const layer = source ? Layer.merge(PgStoreLayer(source), Layer.succeed(TraceBlobStore, new LocalBlobs(dir))) : LocalStoreLayer(dir);
-  const app = await createFetchHandler({ encryptionKey: key, adapters: { codex: adapter }, platform, adminToken: admin },
+  const app = await createFetchHandler({ encryptionKey: key, adapters: { codex: adapter, agy: adapter }, platform, adminToken: admin },
     layer, NodeWebhooks, async file => file);
   t.after(() => Effect.runPromise(app.dispose));
   const call = (path: string, method = "GET", data?: unknown, token: string = admin) =>
@@ -257,6 +257,28 @@ async function exercise(t: TestContext, source?: Transaction | string) {
   assert.equal(shell.at(-1), false);
   delete platform.codexApiKey;
   assert.equal((await start()).status, 422);
+  const agy = { ...run, harness: "agy", model: "gemini-4-hydrogen-low" };
+  const submit = () => call("runs", "POST", agy, apiKey);
+  assert.equal((await submit()).status, 422);
+  platform.geminiApiKey = fallback;
+  for (const geminiApiKey of [provider, replacement, null]) {
+    const updated = await (await patch({ providerKeys: { geminiApiKey } })).json();
+    assert.equal(updated.providers.geminiByok, !!geminiApiKey);
+    verify(updated);
+    if (geminiApiKey) {
+      const row = await stored();
+      assert(row.providerKeysEnc && !row.providerKeysEnc.includes(geminiApiKey));
+      assert.equal(JSON.parse(await Effect.runPromise(open(key, row.id, "provider_keys", row.providerKeysEnc))).geminiApiKey,
+        geminiApiKey);
+    }
+    assert.equal((await submit()).status, 202);
+    await app.idle();
+    assert.equal(used.at(-1), geminiApiKey ?? fallback);
+  }
+  const filtered = await (await call("runs?harness=agy", "GET", undefined, apiKey)).json();
+  assert.equal(filtered.runs.length, 3);
+  assert(filtered.runs.every((r: { harness: string }) => r.harness === "agy"));
+  verify(filtered);
   const rotated = await call(path + "/rotate-key", "POST");
   assert.equal(rotated.headers.get("cache-control"), "no-store");
   const next = await rotated.json();

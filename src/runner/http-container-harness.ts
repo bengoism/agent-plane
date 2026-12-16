@@ -1,5 +1,5 @@
 import { Effect, Fiber, Layer, Schema as S } from "effect";
-import type { ContainerProfile, RunConfig, RunSummary } from "../contracts/index.ts";
+import type { ContainerProfile, RunConfig, RunSummary, RunnerKind } from "../contracts/index.ts";
 import { frame } from "../contracts/stream.ts";
 import { HarnessError } from "../errors.ts";
 import { Harness, withDeadline, type Emit, type RunContext } from "./harness.ts";
@@ -22,7 +22,7 @@ export const runnerTransport = (secret: string, origins: Partial<Record<Containe
   },
 });
 
-export const HttpContainerHarnessLayer = (kind: "codex" | "claude-sdk", transport: Transport) =>
+export const HttpContainerHarnessLayer = (kind: RunnerKind, transport: Transport) =>
   Layer.succeed(Harness, {
     kind,
     run: Effect.fnUntraced(function*(ctx: RunContext, emit: Emit) {

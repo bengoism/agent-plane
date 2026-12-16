@@ -58,7 +58,7 @@ OpenSSL. Run the commands from the repository root.
 
 Choose **Projects → New project** and select `minimal`. Save the project
 key and webhook secret when shown. Add per-project provider keys for billable
-runs or set optional `CODEX_API_KEY` and `ANTHROPIC_API_KEY` defaults in
+runs or set optional `GEMINI_API_KEY`, `CODEX_API_KEY` and `ANTHROPIC_API_KEY` defaults in
 `.env` and run `docker compose up -d` again. See the [run API](architecture.md#run-api).
 
 ## Optional runners
