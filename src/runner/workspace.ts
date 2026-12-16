@@ -44,7 +44,8 @@ const temporary = (prefix: string) => Effect.acquireRelease(
 export const turnDirectories = Effect.fnUntraced(function*(allowShell: boolean) {
   const home = yield* temporary("agent-plane-");
   const cwd = allowShell ? yield* temporary("agent-work-") : home;
-  const env: NodeJS.ProcessEnv = {};
+  const tmp = yield* temporary("agent-tmp-");
+  const env: NodeJS.ProcessEnv = { TMPDIR: tmp, TEMP: tmp, TMP: tmp };
   if (allowShell) {
     for (const key of ["CHROMIUM_PATH", "NODE_PATH", "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "EMF_PLUS_DISABLE", "YUNET_MODEL_PATH"]) {
       const value = process.env[key];

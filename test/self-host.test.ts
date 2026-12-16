@@ -36,6 +36,7 @@ test("self-host requires admin, runtime login, encryption and private runner con
   assert(!custom.options.runnerAvailable({ ...value, slug: "constructor" }));
   for (const name of Object.keys(env)) await assert.rejects(read({ [name]: "" }), new RegExp(name));
   for (const changes of [
+    { MAX_ACTIVE_TURNS: "0" }, { MAX_PROJECT_TURNS: "-1" }, { MAX_SSE_STREAMS: "1.5" },
     { PORT: "65536" }, { PORT: "1.5" }, { HOST: " " }, { TRACES_DIR: "../" }, { ENCRYPTION_KEY: "invalid" },
     { DATABASE_URL: env.DATABASE_URL.replace("plane_backend", "postgres") },
     { DATABASE_URL: env.DATABASE_URL + "?user=postgres" }, { PUBLIC_ORIGIN: "http://proxy" },

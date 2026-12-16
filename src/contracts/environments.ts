@@ -22,6 +22,7 @@ export const stockImage = ({ imageRef }: { imageRef: string }) => imageRef === "
 // Allow registry ports, tags and digest pins, never URL schemes or userinfo.
 const image = /^[a-zA-Z0-9][a-zA-Z0-9._-]*(?::[0-9]+(?=\/))?(?:\/[a-zA-Z0-9][a-zA-Z0-9._-]*)*(?::[a-zA-Z0-9_][a-zA-Z0-9._-]*)?(?:@sha256:[a-f0-9]{64})?$/;
 export const runnerPolicy = S.Struct({
+  allowShell: S.Boolean,
   imageRef: S.String.check(S.isMaxLength(256), S.isPattern(image)),
   egressMode: S.Literals(["restricted", "unrestricted"]),
   allowedHosts: S.Array(S.String.check(S.makeFilter(validHost))).check(S.isMaxLength(32),
@@ -35,7 +36,6 @@ export const environment = S.Struct({
   name: S.Trim.check(S.isMinLength(1), S.isMaxLength(120), S.isPattern(/^[^\x00-\x1f]+$/u)),
   ...runnerPolicy.fields,
   enabled: S.Boolean,
-  allowShell: S.Boolean,
 });
 export type Environment = typeof environment.Type;
 export type EnvironmentPatch = Partial<Omit<Environment, "slug">>;

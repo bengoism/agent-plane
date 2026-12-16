@@ -1,13 +1,32 @@
 import { createHash } from "node:crypto";
 import { Effect, Schema as S } from "effect";
-import { ValidationError } from "../errors.ts";
+import { ProvisionError, ValidationError } from "../errors.ts";
 import { profileSlug, type Environment } from "../contracts/environments.ts";
 import { agyModels } from "../contracts/pricing.ts";
 import { label, RunContract, type RunnerKind } from "../contracts/index.ts";
 import type { HarnessLayer } from "../runner/harness.ts";
 import type { ProjectRecord } from "../storage/index.ts";
 
+export interface LimitEnv {
+  MAX_ACTIVE_TURNS?: string;
+  MAX_PROJECT_TURNS?: string;
+  MAX_SSE_STREAMS?: string;
+}
+
+export function capacity(env: LimitEnv) {
+  function read(name: keyof LimitEnv, fallback: number) {
+    const value = env[name];
+    if (value === undefined) return fallback;
+    if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) {
+      throw new ProvisionError({ message: "Invalid " + name });
+    }
+    return Number(value);
+  }
+  return { turns: read("MAX_ACTIVE_TURNS", 4), project: read("MAX_PROJECT_TURNS", 2), streams: read("MAX_SSE_STREAMS", 16) };
+}
+
 export interface Options {
+  limits?: ReturnType<typeof capacity>;
   encryptionKey: CryptoKey;
   platform?: { codexApiKey?: string; anthropicApiKey?: string; geminiApiKey?: string };
   adapters: Partial<Record<RunnerKind, HarnessLayer>>;

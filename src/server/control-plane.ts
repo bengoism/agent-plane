@@ -3,13 +3,14 @@ import { gzipSync } from "node:zlib";
 import { Cause, Context, Deferred, Effect, Exit, Fiber, FiberSet, Layer, Option, Queue, Semaphore } from "effect";
 import { decode, type EventBody, type NormalizedRunEvent, type Outcome, type RunConfig,
   type RunSummary, type Usage } from "../contracts/index.ts";
-import { AuthError, BudgetExceededError, ConflictError, HarnessError, RunTimeoutError, StorageError,
+import { AuthError, BudgetExceededError, CapacityError, ConflictError, HarnessError, RunTimeoutError, StorageError,
   ForbiddenError, MonthlyBudgetExceededError, ProviderUnavailableError, UnavailableError, ValidationError } from "../errors.ts";
 import { emptyUsage } from "../contracts/usage.ts";
 import { mask, redact } from "../runner/redact.ts";
 import { Harness, runHarness, type HarnessLayer, type RunError } from "../runner/harness.ts";
 import { ControlPlaneStore, TraceBlobStore, type CleanupHandle, type ProjectRecord, type Run } from "../storage/index.ts";
-import { create, hash, validateInput, type Options } from "./config.ts";
+import { TraceBuffer } from "../storage/trace.ts";
+import { capacity, create, hash, validateInput, type Options } from "./config.ts";
 import { AnthropicManagedHarnessAdapter } from "../runner/anthropic-managed-adapter.ts";
 import { open } from "../storage/crypto.ts";
 import type { Environment } from "../contracts/environments.ts";
@@ -32,7 +33,7 @@ interface Job {
   finalizing?: boolean;
   worker?: Fiber.Fiber<RunSummary, RunError>;
   expiry?: Fiber.Fiber<void>;
-  trace: string[];
+  trace: TraceBuffer;
 }
 
 function cumulative(base: Usage, turn: Usage): Usage {
@@ -249,7 +250,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
         Effect.tap(() => Effect.sync(() => { job.vault = vault; }))),
       onSession: (id, vault) => store.saveHandle({ runId, session: id, vault }, run.project).pipe(
         Effect.tap(() => Effect.sync(() => { run.externalSessionId = id; job.vault = vault; }))),
-      trace(raw) { job.trace.push(JSON.stringify(redact(raw, secrets)) + "\n"); },
+      trace(raw) { job.trace.append(raw, secrets); },
     }, observe).pipe(
       Effect.provide(adapter),
       Effect.timeout(config.budget.timeoutMs),
@@ -280,9 +281,9 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     if (managedClosed) yield* release(job, true);
     const saved = yield* Effect.isSuccess(Effect.gen(function*() {
       const previous = first ? undefined : yield* blobs.get(run.traceBlobKey);
-      const current = gzipSync(job.trace.join(""));
+      const current = job.trace.gzip();
       yield* blobs.put(run.traceBlobKey, previous ? Buffer.concat([previous, current]) : current, secrets);
-      job.trace = [];
+      job.trace = new TraceBuffer();
     }));
     if (!saved) {
       outcome = "failed";
@@ -316,7 +317,19 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     }
   });
 
-  function launch(job: Job) {
+  // Reserve synchronously across project gates before the first durable write.
+  // Transfer ownership to the worker only after publication succeeds.
+  const limits = options.limits ?? capacity({});
+  const slots = new Map<symbol, string>();
+  const launch = Effect.fnUntraced(function*(job: Job, publish: Effect.Effect<void, StorageError>) {
+    if (slots.size >= limits.turns || [...slots.values()].filter(id => id === job.projectId).length >= limits.project) {
+      return yield* new CapacityError();
+    }
+    const slot = Symbol();
+    const free = Effect.sync(() => { slots.delete(slot); });
+    slots.set(slot, job.projectId);
+    yield* publish.pipe(Effect.onError(() => free));
+    jobs.set(job.run.id, job);
     job.busy = true;
     job.finalizing = false;
     job.cancelled = false;
@@ -325,8 +338,8 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
       yield* interrupted(store, job.run.id, job.run.project).pipe(Effect.ignore);
       yield* release(job, true);
       yield* Effect.logWarning("Run persistence failed");
-    }))));
-  }
+    })), Effect.ensuring(free)));
+  }, Effect.uninterruptible);
 
   const prepare = Effect.fnUntraced(function*(project: ProjectRecord, token: string,
     input: Pick<RunConfig, "harness" | "mcpServers"> & { webhookUrl?: string }) {
@@ -381,12 +394,9 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
       };
       const config = { runId: id, harness, model, containerProfile: profile,
         allowShell: environment.allowShell, budget, prompt, mcpServers };
-      const job: Job = { run, environment, projectId: project.id, config, ...ready, trace: [], busy: true };
+      const job: Job = { run, environment, projectId: project.id, config, ...ready, trace: new TraceBuffer(), busy: true };
       if (closed) return yield* new UnavailableError({ message: "Shutting down" });
-      yield* Effect.uninterruptible(store.create(run).pipe(Effect.tap(() => Effect.sync(() => {
-        jobs.set(id, job);
-        launch(job);
-      }))));
+      yield* launch(job, store.create(run));
       return id;
     }));
   });
@@ -414,15 +424,16 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
       delete next.completedAt;
       delete next.finalText;
       // Publish the reservation before admitting another turn for this project.
-      yield* store.append(next, { type: "run.started", harness: run.harness, model: run.model,
-        runId: id, seq: next.lastSeq, ts: next.startedAt });
-      if (job.expiry) yield* Fiber.interrupt(job.expiry);
-      Object.assign(job, ready, { environment, run: next, secrets: [...new Set([...job.secrets, ...ready.secrets])] });
-      job.config = { ...config, allowShell: environment.allowShell, budget: { ...config.budget, maxUsd: max / 1e9,
-        softWarnUsd: Math.min(config.budget.softWarnUsd, max / 1e9) },
-        prompt: run.harness !== "anthropic-managed"
-          ? config.prompt + "\n\nAssistant:\n" + (run.finalText ?? "") + "\n\nUser:\n" + text : text };
-      launch(job);
+      yield* launch(job, Effect.gen(function*() {
+        yield* store.append(next, { type: "run.started", harness: run.harness, model: run.model,
+          runId: id, seq: next.lastSeq, ts: next.startedAt });
+        if (job.expiry) yield* Fiber.interrupt(job.expiry);
+        Object.assign(job, ready, { environment, run: next, secrets: [...new Set([...job.secrets, ...ready.secrets])] });
+        job.config = { ...config, allowShell: environment.allowShell, budget: { ...config.budget, maxUsd: max / 1e9,
+          softWarnUsd: Math.min(config.budget.softWarnUsd, max / 1e9) },
+          prompt: run.harness !== "anthropic-managed"
+            ? config.prompt + "\n\nAssistant:\n" + (run.finalText ?? "") + "\n\nUser:\n" + text : text };
+      }));
     }));
   }, Effect.uninterruptible);
 
@@ -443,7 +454,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     const old = yield* blobs.get(run.traceBlobKey);
     if (job && job.trace !== fresh) return (yield* blobs.get(run.traceBlobKey)) ?? gzipSync("");
     if (!fresh?.length) return old ?? gzipSync("");
-    return Buffer.concat([old ?? Buffer.alloc(0), gzipSync(fresh.join(""))]);
+    return Buffer.concat([old ?? Buffer.alloc(0), fresh.gzip()]);
   });
 
   yield* Effect.addFinalizer(() => Effect.gen(function*() {

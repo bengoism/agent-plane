@@ -1,3 +1,5 @@
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Effect } from "effect";
@@ -25,4 +27,22 @@ test("only shell turns inherit configured office tool settings", async t => {
       assert(!Object.hasOwn(unset.env, key));
     }
   })));
+});
+
+test("each turn owns a private temporary directory and removes its contents", async () => {
+  const paths = await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
+    const paths = [];
+    for (const allowShell of [true, false]) {
+      const { home, cwd, env } = yield* turnDirectories(allowShell);
+      const tmp = env.TMPDIR;
+      assert(tmp && tmp !== home && tmp !== cwd);
+      assert.equal(tmp, env.TEMP);
+      assert.equal(tmp, env.TMP);
+      writeFileSync(join(tmp, "test"), "temporary");
+      paths.push(tmp);
+    }
+    return paths;
+  })));
+  assert.notEqual(paths[0], paths[1]);
+  for (const path of paths) assert(!existsSync(path));
 });

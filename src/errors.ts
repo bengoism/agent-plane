@@ -13,6 +13,7 @@ export class ConflictError extends Data.TaggedError("ConflictError")<{
   message: "No resumable session" | "Run is not active" | "Environment already exists" | "Project already exists" | "Project changed, retry"
     | "Managed run is active" | "Managed cleanup pending";
 }> {}
+export class CapacityError extends Data.TaggedError("CapacityError") {}
 export class UnavailableError extends Data.TaggedError("UnavailableError")<{
   message: "Harness unavailable" | "Shutting down";
 }> {}

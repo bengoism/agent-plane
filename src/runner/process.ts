@@ -60,7 +60,10 @@ export const execute = Effect.fnUntraced(function*(
         yield* revoke;
         if (child.pid) yield* terminate(child.pid);
         // Keep reading stdout and OTLP throughout TERM and drain buffered lines.
-        yield* Deferred.await(closed);
+        // A descendant in another session can keep a pipe open indefinitely.
+        yield* Deferred.await(closed).pipe(Effect.interruptible, Effect.timeout(2000), Effect.ignore);
+        child.stdout.destroy();
+        child.stdin.destroy();
       }),
     );
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });

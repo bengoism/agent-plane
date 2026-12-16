@@ -1,3 +1,5 @@
+import { gzipSync, gunzipSync } from "node:zlib";
+import { R2BlobStore } from "../../src/storage/r2-store.ts";
 import { exerciseContainer } from "./container.ts";
 import type { Fetcher } from "@cloudflare/workers-types";
 import { createFetchHandler } from "../../src/server/fetch.ts";
@@ -48,6 +50,16 @@ export default {
     }
     const params = new URL(request.url).searchParams;
     const end = params.get("end");
+    if (end === "trace") {
+      let trace = "";
+      const store = new R2BlobStore({
+        async get() { return null; }, async delete() {},
+        async put(_key, bytes) { trace = gunzipSync(bytes).toString(); },
+      });
+      const large = gzipSync(Buffer.alloc(7 * 1024 * 1024));
+      await Effect.runPromise(store.put("demo/run/raw.ndjson.gz", large));
+      return Response.json(JSON.parse(trace));
+    }
     if (end) return Response.json(await exerciseContainer(Number(params.get("budget")), end));
     const managed = new AnthropicManagedHarnessAdapter({
       apiKey: "test", agentId: "agent", environmentId: "env", fetch: respond,

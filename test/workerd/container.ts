@@ -1,6 +1,8 @@
 import { RunnerContainer } from "../../src/worker/index.ts";
 
 export async function exerciseContainer(timeoutMs: number, end: string) {
+  const imageRef = end === "error" ? "dev" : end === "cancel" || end === "empty" ? "browser-office" : "minimal";
+  const allowShell = end !== "empty";
   const webhook = end === "webhook";
   const path = webhook ? "/internal/webhook" : "/internal/runs";
   const waits: Promise<void>[] = [];
@@ -12,7 +14,10 @@ export async function exerciseContainer(timeoutMs: number, end: string) {
   });
   const container = {
     running: false, images: { minimal: "minimal" },
-    start() { this.running = true; },
+    start({ env }: { env: Record<string, string> }) {
+      if (env.RUNNER_ALLOW_SHELL !== (allowShell && imageRef !== "minimal" ? "1" : undefined)) throw new Error("Shell policy");
+      this.running = true;
+    },
     async interceptOutboundHttps() {},
     async setInactivityTimeout(ms: number) { inactivity = ms; },
     async destroy() { destroyed++; },
@@ -29,9 +34,9 @@ export async function exerciseContainer(timeoutMs: number, end: string) {
   const response = await runner.fetch(new Request("https://runner" + path, {
     method: "POST",
     headers: { "x-provider-api-key": "test", "x-runner-policy": JSON.stringify({
-      imageRef: "minimal", egressMode: "restricted", resourceTier: "standard-1", allowedHosts: [],
+      imageRef, allowShell, egressMode: "restricted", resourceTier: "standard-1", allowedHosts: [],
     }) },
-    body: JSON.stringify({ runId: "demo", model: "test", harness: "codex", containerProfile: "minimal",
+    body: JSON.stringify({ runId: "demo", model: "test", harness: "codex", containerProfile: imageRef,
       mcpServers: [], budget: { maxUsd: 1, softWarnUsd: 0.8, timeoutMs }, prompt: "go" }),
   }));
   const result = () => ({ status: response.status, inactivity, destroyed, waits: waits.length, cancelled });

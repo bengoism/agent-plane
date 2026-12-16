@@ -18,6 +18,15 @@ const login = S.decodeUnknownSync(S.fromJsonString(S.Struct({
   id_token_email: S.optionalKey(S.String),
 })));
 
+// agy ignores failed user hooks. Make the shell emit an explicit decision
+// even if the checker fails to load, parse its input or find a server.
+const toolPolicy = {
+  restricted: { PreToolUse: [{ matcher: "*", hooks: [{
+    type: "command",
+    command: `if node ./allow-tool.cjs; then echo '{"decision":"allow"}'; else echo '{"decision":"deny","reason":"Disabled by runner policy"}'; fi`,
+  }] }] },
+};
+
 export class AgyHarnessAdapter implements HarnessAdapter {
   readonly kind = "agy";
   private readonly executable: string;
@@ -98,14 +107,26 @@ export class AgyHarnessAdapter implements HarnessAdapter {
           await writeFile(join(cli, "settings.json"), JSON.stringify({
             modelProvider: apiKey ? "gemini" : undefined,
             permissions: allowShell ? undefined : {
-              deny: ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)"],
+              deny: ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)"],
             },
           }), options);
+          if (!allowShell || mcpServers.length) await mkdir(config, { recursive: true, mode: 0o700 });
+          if (!allowShell) {
+            await writeFile(join(config, "hooks.json"), JSON.stringify(toolPolicy), options);
+            await writeFile(join(config, "allow-tool.cjs"), `
+const { toolCall } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+const servers = ${JSON.stringify(Object.keys(servers))};
+const name = toolCall?.name;
+const allowed = typeof name === "string" && (name === "finish" ||
+  servers.some(server => name.startsWith("mcp_" + server + "_") && name.length > server.length + 5) ||
+  (name === "call_mcp_tool" && servers.includes(toolCall.args?.ServerName) && typeof toolCall.args?.ToolName === "string"));
+process.exitCode = allowed ? 0 : 1;
+`, options);
+          }
           if (mcpServers.length) {
             // With read_file denied the model cannot inspect lazy schemas.
             // A read-only schema cache selects agy's documented eager fallback.
             if (!allowShell) await mkdir(join(cli, "mcp"), { mode: 0o500 });
-            await mkdir(config, { recursive: true, mode: 0o700 });
             await writeFile(join(config, "mcp_config.json"), JSON.stringify({ mcpServers: servers }), options);
           }
         },

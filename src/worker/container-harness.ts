@@ -57,10 +57,10 @@ export const CloudflareContainerHarnessLayer = (kind: RunnerKind, env: Bindings)
     secret: env.RUNNER_SECRET,
     target({ runId }, policy) {
       if (!policy || !stockImage(policy)) return;
-      const { imageRef, resourceTier, egressMode, allowedHosts } = policy;
+      const { imageRef, resourceTier, egressMode, allowedHosts, allowShell } = policy;
       const target = env.RUNNER.getByName(runId + "-" + crypto.randomUUID());
       return { origin: "https://runner", fetch(request) {
-        request.headers.set("x-runner-policy", JSON.stringify({ imageRef, resourceTier, egressMode, allowedHosts }));
+        request.headers.set("x-runner-policy", JSON.stringify({ imageRef, resourceTier, egressMode, allowedHosts, allowShell }));
         return target.fetch(request);
       } };
     },

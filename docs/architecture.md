@@ -29,6 +29,20 @@ The router uses Web Fetch requests and responses. The core also uses Node
 APIs such as crypto and zlib. The Worker enables `nodejs_compat` and keeps
 the SDK and subprocess imports in the Node images.
 
+## Coordinator limits
+
+Each coordinator accepts up to four active turns (`MAX_ACTIVE_TURNS`),
+two per project (`MAX_PROJECT_TURNS`), and 16 open event streams
+(`MAX_SSE_STREAMS`, including Inspector streams). Set positive decimal
+integers in the Node environment, Compose environment file or Worker vars.
+Starts, follow-ups and stream requests return HTTP 429 at capacity.
+Wait for a slot before retrying.
+
+Raw traces are capped at 256 KiB per record and 2 MiB per turn in UTF-8.
+R2 keeps at most 4 MiB uncompressed per run. A complete
+`{"truncated":true}` record marks omitted data. Oversized legacy objects
+can be replaced with just the marker. Normalized events and usage continue.
+
 ## Local control plane
 
 Use Linux and Node 22.18+ with one server process per data directory.

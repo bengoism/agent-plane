@@ -1,11 +1,11 @@
 import { timingSafeEqual } from "node:crypto";
 import { Cause, Effect, Layer, ManagedRuntime, Option, Schema as S } from "effect";
 import { decode, label, RunContract } from "../contracts/index.ts";
-import { AuthError, ForbiddenError, NotFoundError, ValidationError, StorageError, PayloadTooLargeError,
+import { AuthError, CapacityError, ForbiddenError, NotFoundError, ValidationError, StorageError, PayloadTooLargeError,
   ContentTypeError, type CryptoError, type MonthlyBudgetExceededError, type ProviderUnavailableError, type ConflictError, type UnavailableError, type WebhookSsrfError,
   type WebhookDeliveryError, type McpProxyError, type HarnessError } from "../errors.ts";
 import { statuses, type Run, ControlPlaneStore, TraceBlobStore } from "../storage/index.ts";
-import { hash, message, models, type Options } from "./config.ts";
+import { capacity, hash, message, models, type Options } from "./config.ts";
 import { ControlPlane, recover } from "./control-plane.ts";
 import { environmentRequest } from "./environments.ts";
 import { projectRequest } from "./projects.ts";
@@ -39,13 +39,14 @@ const body = Effect.fnUntraced(function*(req: Request) {
   });
 });
 
-type HttpError = AuthError | ForbiddenError | NotFoundError | ValidationError | StorageError | PayloadTooLargeError
+type HttpError = AuthError | CapacityError | ForbiddenError | NotFoundError | ValidationError | StorageError | PayloadTooLargeError
   | CryptoError | MonthlyBudgetExceededError | ProviderUnavailableError | ContentTypeError | ConflictError | UnavailableError | WebhookSsrfError | WebhookDeliveryError | McpProxyError | HarnessError;
 
 function respondError(cause: Cause.Cause<HttpError>) {
   const fail = (status: number, error: string) => json(status, { error });
   const error = Option.getOrUndefined(Cause.findErrorOption(cause));
   switch (error?._tag) {
+    case "CapacityError": return fail(429, "Too many concurrent requests");
     case "AuthError": return fail(401, "Unauthorized");
     case "MonthlyBudgetExceededError": return fail(402, "Monthly budget exceeded");
     case "ProviderUnavailableError": return fail(422, "Missing provider credentials for this harness");
@@ -76,13 +77,15 @@ function view(run: Run) {
 }
 
 // Always read the durable cursor, including while live. No replay/subscribe gap.
-const stream = Effect.fnUntraced(function*(run: Run, last: string, signal: AbortSignal) {
+const stream = Effect.fnUntraced(function*(run: Run, last: string, signal: AbortSignal,
+  streams: Set<AbortController>, max: number) {
   const store = yield* ControlPlaneStore;
   const plane = yield* ControlPlane;
   let seq = Number(last);
   if (!/^\d+$/.test(last) || !Number.isSafeInteger(seq) || seq > run.lastSeq) {
     return yield* new ValidationError({ message: "Invalid event cursor" });
   }
+  if (streams.size >= max) return yield* new CapacityError();
   const stop = new AbortController();
   const encoder = new TextEncoder();
   const read = Effect.gen(function*() {
@@ -100,12 +103,17 @@ const stream = Effect.fnUntraced(function*(run: Run, last: string, signal: Abort
   });
   const combined = AbortSignal.any([signal, stop.signal]);
   const data = new ReadableStream<Uint8Array>({
+    start() {
+      if (combined.aborted) return;
+      streams.add(stop);
+      combined.addEventListener("abort", () => streams.delete(stop), { once: true });
+    },
     async pull(controller) {
       try {
         const chunk = await Effect.runPromise(read, { signal: combined });
         if (chunk) controller.enqueue(encoder.encode(chunk));
-        else controller.close();
-      } catch { controller.error(new StorageError()); }
+        else { controller.close(); stop.abort(); }
+      } catch { controller.error(new StorageError()); stop.abort(); }
     },
     cancel() { stop.abort(); },
   });
@@ -137,6 +145,8 @@ export async function createFetchHandler(options: Options,
     throw error;
   }
 
+  const streams = new Set<AbortController>();
+  const limits = options.limits ?? capacity({});
   const handle = Effect.fnUntraced(function*(req: Request, headers: Headers, loopback: boolean) {
     const plane = yield* ControlPlane;
     const store = yield* ControlPlaneStore;
@@ -214,7 +224,7 @@ export async function createFetchHandler(options: Options,
       if (!run) return yield* new NotFoundError();
       const action = match[2];
       if (get && !action) return json(200, view(run));
-      if (get && action === "events") return yield* stream(run, req.headers.get("last-event-id") ?? "0", req.signal);
+      if (get && action === "events") return yield* stream(run, req.headers.get("last-event-id") ?? "0", req.signal, streams, limits.streams);
       if (get && action === "trace") {
         const data = yield* plane.trace(run);
         return new Response(Uint8Array.from(data), { headers: { "content-type": "application/gzip",

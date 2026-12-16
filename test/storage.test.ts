@@ -112,7 +112,7 @@ test("R2 verifies and masks gzip members, handles misses, deletion and rejected 
   const files = new Map<string, Uint8Array>();
   const bucket: Bucket = {
     async put(k, v) { files.set(k, v); },
-    async get(k) { return files.has(k) ? { async arrayBuffer() { return Uint8Array.from(files.get(k)!).buffer; } } : null; },
+    async get(k) { return files.has(k) ? { size: files.get(k)!.length, async arrayBuffer() { return Uint8Array.from(files.get(k)!).buffer; } } : null; },
     async delete(k) { files.delete(k); },
   };
   const key = "a/run/raw.ndjson.gz";
@@ -124,6 +124,17 @@ test("R2 verifies and masks gzip members, handles misses, deletion and rejected 
     const data = gunzipSync((yield* store.get(key))!).toString();
     assert.doesNotMatch(data, /private|hidden|raw/);
     assert.equal(data.trim().split("\n").length, 2);
+    for (const large of [Buffer.alloc(7 * 1024 * 1024), gzipSync(Buffer.alloc(7 * 1024 * 1024))]) {
+      yield* store.put(key, large);
+      assert.deepEqual(JSON.parse(gunzipSync((yield* store.get(key))!).toString()), { truncated: true });
+    }
+    const line = JSON.stringify({ text: "å".repeat(120000) }) + "\n";
+    yield* store.put(key, Buffer.concat([gzipSync(line.repeat(15)), gzipSync(line.repeat(6))]));
+    const merged = gunzipSync((yield* store.get(key))!);
+    assert(merged.length <= 4 * 1024 * 1024);
+    assert(merged.toString().endsWith('{"truncated":true}\n'));
+    files.set(key, Buffer.alloc(6 * 1024 * 1024));
+    assert.deepEqual(JSON.parse(gunzipSync((yield* store.get(key))!).toString()), { truncated: true });
     assert(yield* Effect.isFailure(store.put(key, gzipSync("bad"))));
     assert(yield* Effect.isFailure(store.get("../bad")));
     assert(store instanceof R2BlobStore);
@@ -149,7 +160,7 @@ test("Fetch → SDK → PG/R2 handles auth rotation, multi-turn totals, Last-Eve
     async put(key, value) { files.set(key, value); },
     async get(key) {
       const file = files.get(key);
-      return file ? { arrayBuffer: async () => Uint8Array.from(file).buffer } : null;
+      return file ? { size: file.length, arrayBuffer: async () => Uint8Array.from(file).buffer } : null;
     },
     async delete(key) { files.delete(key); },
   });

@@ -1,3 +1,4 @@
+import { capacity, type LimitEnv } from "../server/config.ts";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { DurableObjectState, Fetcher, Hyperdrive, R2Bucket, Request as WorkerRequest } from "@cloudflare/workers-types";
 import { Effect, Layer, Schedule, Schema as S } from "effect";
@@ -11,7 +12,7 @@ import { PgStoreLayer } from "../storage/pg-store.ts";
 import { R2BlobStoreLayer } from "../storage/r2-store.ts";
 import { CloudflareContainerHarnessLayer, egress, permits, runResponse, webhookStart, type Policy, type Bindings, type ContainerBinding } from "./container-harness.ts";
 
-interface Env extends Bindings {
+interface Env extends Bindings, LimitEnv {
   CONTROL: ContainerBinding;
   HYPERDRIVE: Hyperdrive;
   TRACES_BUCKET: R2Bucket;
@@ -29,6 +30,7 @@ async function initialize(env: Env) {
   const storage = Layer.merge(PgStoreLayer(env.HYPERDRIVE.connectionString), R2BlobStoreLayer(env.TRACES_BUCKET));
   return createFetchHandler({
     encryptionKey: key, adminToken: env.ADMIN_TOKEN,
+    limits: capacity(env),
     platform: { codexApiKey: env.CODEX_API_KEY, anthropicApiKey: env.ANTHROPIC_API_KEY, geminiApiKey: env.GEMINI_API_KEY },
     adapters: {
       agy: CloudflareContainerHarnessLayer("agy", env),
@@ -120,7 +122,10 @@ export class RunnerContainer {
         for (const host of hosts) await container.interceptOutboundHttps(host, handler);
         if (this.cancelled) return new Response(null, { status: 409 });
         container.start({ image: container.images[policy.imageRef]!, enableInternet: false, instance: policy.resourceTier,
-          env: { RUNNER_SECRET: this.env.RUNNER_SECRET, NODE_EXTRA_CA_CERTS: "/etc/cloudflare/certs/cloudflare-containers-ca.crt" } });
+          env: { RUNNER_SECRET: this.env.RUNNER_SECRET,
+            ...(policy.allowShell && policy.imageRef !== "minimal" && config.containerProfile !== "minimal"
+              ? { RUNNER_ALLOW_SHELL: "1" } : {}),
+            NODE_EXTRA_CA_CERTS: "/etc/cloudflare/certs/cloudflare-containers-ca.crt" } });
         await container.setInactivityTimeout(Math.min(Math.max(config.budget.timeoutMs + 60_000, 120_000), 6 * 3_600_000));
       }
       const probe = Effect.tryPromise({
