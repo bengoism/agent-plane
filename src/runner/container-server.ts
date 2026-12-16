@@ -5,6 +5,7 @@ import { Effect, Fiber, Layer, ManagedRuntime, Schema as S } from "effect";
 import { decode, RunContract } from "../contracts/index.ts";
 import { PayloadTooLargeError, ValidationError } from "../errors.ts";
 import { publicAddress, sendPinned } from "../server/webhooks.ts";
+import { AgyHarnessAdapter } from "./agy-adapter.ts";
 import { CodexHarnessAdapter } from "./codex-adapter.ts";
 import { runHarness } from "./harness.ts";
 import { registry, type HarnessRegistry } from "./registry.ts";
@@ -30,7 +31,7 @@ export const relay = Effect.fnUntraced(function*(input: unknown, send: typeof se
 });
 
 // Standard containers block the nested user namespaces required by bubblewrap.
-const containerRegistry = { ...registry, codex: CodexHarnessAdapter.layer("codex", "danger-full-access") };
+const containerRegistry = { ...registry, agy: AgyHarnessAdapter.layer("agy", false), codex: CodexHarnessAdapter.layer("codex", "danger-full-access") };
 
 export function createContainerServer(secret: string, adapters: HarnessRegistry = containerRegistry, webhookOnly = false) {
   if (!secret) throw new Error("Missing runner credential");
@@ -93,7 +94,7 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
     const apiKey = req.headers["x-provider-api-key"];
     if (Array.isArray(apiKey)) return res.writeHead(400).end();
     const secrets = [secret, apiKey ?? "", process.env.CODEX_API_KEY ?? "", process.env.ANTHROPIC_API_KEY ?? "",
-      ...config.mcpServers.flatMap(s => [s.bearerToken, ...Object.values(s.headers ?? {})])];
+      process.env.GEMINI_API_KEY ?? "", ...config.mcpServers.flatMap(s => [s.bearerToken, ...Object.values(s.headers ?? {})])];
     res.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-store" });
     res.flushHeaders();
     const write = (value: unknown) => {

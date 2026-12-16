@@ -19,7 +19,7 @@ data. Remove tokens, request bodies, traces and identifying details.
   secret and provider configuration with fresh 12-byte IVs. Authenticated
   additional data binds each ciphertext to `projectId:webhook_secret` or
   `projectId:provider_keys`. Back up the 32-byte encryption key separately.
-- **Runners.** For Codex and Claude SDK, the [loopback proxy](src/runner/mcp-proxy.ts)
+- **Runners.** For Codex, Antigravity CLI and Claude SDK, the [loopback proxy](src/runner/mcp-proxy.ts)
   injects MCP tokens and extra headers in memory. Treat the private URLs as
   credentials. Provider API keys enter the child environment. Managed Agents
   use a hosted vault for MCP tokens. Trust only approved upstreams and isolate
@@ -46,7 +46,9 @@ Treat prompts, documents and tool output as potential sources of instructions.
 
 Cloudflare provides a disposable microVM per turn. Codex uses
 `danger-full-access` for shell-enabled container turns. Claude SDK pre-approves
-Bash and file operations. A separate working directory prevents accidental
+Bash and file operations. Antigravity CLI auto-approves actions subject to
+explicit [deny rules](docs/environments.md#shell-access). These rules rely
+on CLI enforcement. Shell-enabled turns can read the process environment. A separate working directory prevents accidental
 mixing of files with configuration. It provides no isolation between processes
 with the same UID. Although the child environment excludes `RUNNER_SECRET`,
 code can access same-user process data, provider credentials and loopback

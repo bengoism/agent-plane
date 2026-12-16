@@ -325,7 +325,7 @@ button.primary:hover { background: var(--ink2); }
 .metric small { display: block; font-size: 12px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); }
 .metric strong { display: block; white-space: pre-line; font-size: 15px; font-weight: 550; color: var(--ink); }
 .metric.err strong { color: var(--err); font-weight: 650; }
-.providers { display: grid; grid-template-columns: repeat(3,1fr); gap: 8px; background: var(--sunken); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.providers { display: grid; grid-template-columns: repeat(2,1fr); gap: 8px; background: var(--sunken); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
 .actions { margin-top: auto; gap: 8px; padding-top: 14px; border-top: 1px solid var(--line); }
 label,dialog small { font-size: 14px; color: var(--ink2); }
 dialog input,dialog select,dialog textarea { display: block; font: 16px system-ui; color: var(--ink); background: white; width: 100%; max-width: 100%; padding: 8px; border: 1px solid var(--line2); border-radius: 6px; margin-top: 5px; }

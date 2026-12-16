@@ -18,7 +18,8 @@ export function projectRow(r: Record<string, unknown>): ProjectRecord {
     apiKeyHash: bytes(r.digest), apiKeyPrefix: String(r.api_key_prefix), mcpUrls: json(r.mcp_urls),
     webhookUrl: r.webhook_url as string | null, webhookSecretEnc: r.hook == null ? null : bytes(r.hook),
     providerKeysEnc: r.keys_enc == null ? null : bytes(r.keys_enc),
-    providers: { codexByok: !!flags.codexByok, anthropicByok: !!flags.anthropicByok, anthropicManaged: !!flags.anthropicManaged },
+    providers: { codexByok: !!flags.codexByok, anthropicByok: !!flags.anthropicByok,
+      geminiByok: !!flags.geminiByok, anthropicManaged: !!flags.anthropicManaged },
     monthlyBudgetNanos: r.monthly_budget_nanodollars == null ? null : number(r.monthly_budget_nanodollars),
     monthSpendNanos: number(r.spend), createdAt: time(r.created_at), updatedAt: time(r.updated_at), revision: number(r.revision),
   };

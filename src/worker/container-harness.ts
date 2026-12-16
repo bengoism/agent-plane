@@ -1,6 +1,6 @@
 import { HttpContainerHarnessLayer } from "../runner/http-container-harness.ts";
 import { stockImage, validHost, type RunnerPolicy } from "../contracts/environments.ts";
-import type { RunConfig } from "../contracts/index.ts";
+import type { RunConfig, RunnerKind } from "../contracts/index.ts";
 
 export interface ContainerBinding {
   getByName(name: string): { fetch(request: Request): Promise<Response> };
@@ -36,7 +36,9 @@ export function runResponse(response: Response, destroy: () => void) {
 
 export function egress(config: RunConfig, policy: RunnerPolicy) {
   const unrestricted = policy.egressMode === "unrestricted";
-  const origins = [...new Set([config.harness === "codex" ? "https://api.openai.com" : "https://api.anthropic.com",
+  const provider = config.harness === "codex" ? "https://api.openai.com"
+    : config.harness === "agy" ? "https://generativelanguage.googleapis.com" : "https://api.anthropic.com";
+  const origins = [...new Set([provider,
     ...config.mcpServers.map(server => new URL(server.url).origin),
     ...policy.allowedHosts.map(host => "https://" + host)])];
   return { origins, unrestricted, hosts: unrestricted ? ["*"] : [...new Set(origins.map(origin => new URL(origin).hostname))] };
@@ -50,7 +52,7 @@ export function permits(url: URL, { origins, unrestricted }: Policy) {
     (origins.includes(url.origin) || (unrestricted && !url.port && validHost(url.hostname)));
 }
 
-export const CloudflareContainerHarnessLayer = (kind: "codex" | "claude-sdk", env: Bindings) =>
+export const CloudflareContainerHarnessLayer = (kind: RunnerKind, env: Bindings) =>
   HttpContainerHarnessLayer(kind, {
     secret: env.RUNNER_SECRET,
     target({ runId }, policy) {

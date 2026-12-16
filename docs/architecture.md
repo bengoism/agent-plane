@@ -22,7 +22,7 @@ Each turn gets a scoped `Harness` implementation.
 | [ControlPlaneStore](../src/storage/index.ts) | `LocalStoreLayer` → SQLite | `PgStoreLayer` → Hyperdrive → PostgreSQL |
 | [TraceBlobStore](../src/storage/index.ts) | `LocalStoreLayer` → local gzip files | `R2BlobStoreLayer` → private bucket |
 | [WebhookDispatcher](../src/server/dispatcher.ts) | `NodeWebhooks` | `workerWebhooks` → isolated Node relay |
-| [Harness](../src/runner/harness.ts) for Codex and Claude SDK | [Node registry](../src/runner/registry.ts) | `CloudflareContainerHarnessLayer` → Node registry in a fresh container |
+| [Harness](../src/runner/harness.ts) for Codex, Antigravity CLI and Claude SDK | [Node registry](../src/runner/registry.ts) | `CloudflareContainerHarnessLayer` → Node registry in a fresh container |
 | Harness for Managed Agents | `AnthropicManagedHarnessAdapter.layer` → hosted API | Same adapter and API |
 
 The router uses Web Fetch requests and responses. The core also uses Node
@@ -84,10 +84,10 @@ Use a 2–49 character lowercase alphanumeric slug with optional hyphens after
 the first character. The slug cannot change. Use HTTPS endpoints without
 credentials, queries or fragments. The allowed MCP URLs, profile and optional
 `webhookUrl` are pinned by the administrator. Pass MCP bearer tokens with
-each run. Only Codex and Claude SDK accept additional MCP headers.
+each run. Only Codex, Antigravity CLI and Claude SDK accept additional MCP headers.
 
-- Set `providerKeys.codexApiKey` or `providerKeys.anthropicApiKey` for BYOK.
-  Optional platform defaults are `CODEX_API_KEY` and `ANTHROPIC_API_KEY`.
+- Set `providerKeys.geminiApiKey`, `providerKeys.codexApiKey` or `providerKeys.anthropicApiKey` for BYOK.
+  Optional platform defaults are `GEMINI_API_KEY`, `CODEX_API_KEY` and `ANTHROPIC_API_KEY`.
   Managed Agents also need `managedAgentId` and `managedEnvironmentId` inside
   `providerKeys` and a compatible preconfigured agent. Missing credentials
   return 422. PATCH merges provider fields. Use `null` to clear individual
@@ -159,6 +159,9 @@ letters, digits, underscores or hyphens. Admin lists can also filter by
 | Harness | Accepted models |
 | --- | --- |
 | `codex` | `gpt-6.3-astra` |
+| `agy` | `gemini-4-hydrogen-low`, `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, `gemini-4-hydrogen-xhigh` |
+| `agy` | `gemini-4-neon-low`, `gemini-4-neon-medium`, `gemini-4-neon-high`, `gemini-4-neon-xhigh` |
+| `agy` | `gemini-4-carbon-low`, `gemini-4-carbon-medium`, `gemini-4-carbon-high` |
 | `claude-sdk` | `claude-opus-5-5`, `claude-sonnet-5-5` |
 | `anthropic-managed` | `claude-opus-5-5` with a whole-cent ceiling |
 
@@ -192,7 +195,7 @@ in the run totals. Use cumulative `usage` events for budget tracking.
    failure fails the turn.
 4. **Continue.** After a successful turn the coordinator retains prompts,
    MCP credentials and follow-up context in memory for up to 14 days.
-   Codex and SDK receive prior prompts and masked final responses in a fresh
+   Codex, agy and SDK receive prior prompts and masked final responses in a fresh
    working directory. Managed turns reuse the hosted session. Each turn gets
    a fresh timeout. The USD ceiling and event sequence span all turns.
    Reopen SSE after submitting a follow-up.
@@ -218,7 +221,7 @@ bucket. Traces can contain sensitive business data despite masking.
 
 ### Loopback MCP proxy
 
-For each Codex or SDK turn the [Node proxy](../src/runner/mcp-proxy.ts)
+For each Codex, agy or SDK turn the [Node proxy](../src/runner/mcp-proxy.ts)
 creates a random path per server on loopback. It checks the Host and path,
 rejects Origin headers and accepts only GET, POST and DELETE. It forwards
 selected protocol headers, adds configured headers and injects the bearer
@@ -226,6 +229,8 @@ token in memory for the fixed upstream. It streams responses, including
 base64 JPEGs, without following redirects or forwarding cookies or Location.
 
 Codex reads private proxy and meter URLs from a temporary `0600` config.
+Antigravity CLI reads proxy URLs from the turn's private
+`.gemini/config/mcp_config.json` and gets one user message on stdin.
 Claude SDK receives its proxy URLs at initialization. Treat those URLs as
 credentials. The runner revokes proxy access before stopping the harness.
 Managed Agents instead receive MCP bearer tokens through a hosted vault.
@@ -239,7 +244,7 @@ Worker → ControlCoordinator (one Durable Object, shared Fetch router)
   ├─ R2 → project/run/raw.ndjson.gz
   ├─ Anthropic Managed Agents API
   ├─ Signed webhook → isolated Node relay → validated HTTPS address
-  └─ authenticated POST + NDJSON ↔ per-turn Container → Codex or Claude SDK
+  └─ authenticated POST + NDJSON ↔ per-turn Container → Codex, Antigravity CLI or Claude SDK
                                       └─ loopback proxy → configured MCP
 ```
 
@@ -326,6 +331,15 @@ and MCP origins outside the process.
 
 ## Standalone Node runner
 
+For Antigravity CLI, install `agy` 1.5.30 on PATH and export `GEMINI_API_KEY`.
+The adapter sets [`modelProvider` to `gemini`](https://antigravity.google/docs/install)
+in a fresh home. The standalone runner can also copy just the local
+`~/.gemini/antigravity-cli/antigravity-oauth-token` when no key is set.
+It discards the copy after the turn. No personal settings, rules, plugins
+or MCP configuration are imported. The HTTP API requires a provider key.
+For an existing PostgreSQL database, apply migration 0006 to allow `agy`
+runs. Gemini keys share the existing encrypted provider envelope.
+
 For live Codex use, install Codex CLI 0.177.3 and configure its credentials. When no API key is set, the standalone runner
 links the existing Codex login into a temporary home. By default it runs one ephemeral turn
 in an empty directory with a read-only sandbox, shell, plugins, apps and subagents disabled.
@@ -339,7 +353,7 @@ This spends model tokens. Each of two synthetic tests gets a $0.50 stop threshol
 tool events, usage and the exact answer. The JPEG stripe order is random and absent
 from the prompt and metadata.
 
-For a custom Codex or Claude SDK run, pipe one trusted JSON spec to `npm run --silent run:local`. The process
+For a custom Codex, Antigravity CLI or Claude SDK run, pipe one trusted JSON spec to `npm run --silent run:local`. The process
 writes a compact summary to stdout and exclusively creates `events.ndjson` (0600) in
 the current directory. Use a fresh output directory for each run. Example without MCP
 (also spends model tokens) follows.
@@ -358,7 +372,7 @@ the current directory. Use a fresh output directory for each run. Example withou
 
 Populate each server's `name`, `url`, `bearerToken` and optional `headers` in memory.
 Use HTTPS upstream or HTTP on 127.0.0.1. Keep secrets out of prompts and files.
-The parent injects MCP credentials only on upstream requests. The Codex
+The parent injects MCP credentials only on upstream requests. The Codex, Antigravity CLI
 and Claude SDK children receive a minimal environment that can include the
 provider API key. They reach MCP through private loopback URLs. Protect the
 user account, temporary configuration and event file.

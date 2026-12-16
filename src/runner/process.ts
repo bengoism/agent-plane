@@ -26,7 +26,7 @@ const terminate = Effect.fnUntraced(function*(pid: number) {
 export const execute = Effect.fnUntraced(function*(
   executable: string, args: string[],
   { cwd, home, env }: { cwd: string; home: string; env: NodeJS.ProcessEnv }, prompt: string,
-  revoke: Effect.Effect<void>, parse: (line: string) => void, apiKey?: string,
+  revoke: Effect.Effect<void>, parse: (line: string) => void,
 ) {
   const exited = yield* Deferred.make<void, HarnessError>();
   const closed = yield* Deferred.make<void>();
@@ -42,14 +42,13 @@ export const execute = Effect.fnUntraced(function*(
         try: () => {
           const child = spawn(executable, args, {
             cwd, detached: true,
-            env: { ...env, PATH: process.env.PATH, CODEX_API_KEY: apiKey ?? process.env.CODEX_API_KEY,
-              HOME: home, CODEX_HOME: home, OTEL_BLRP_SCHEDULE_DELAY: "50" },
+            env: { ...env, PATH: process.env.PATH, HOME: home },
             stdio: ["pipe", "pipe", "ignore"],
           });
           child.on("error", fail);
           child.once("exit", code => {
-            if (code !== 0) fail();
-            else Deferred.doneUnsafe(exited, Effect.void);
+            // Drain buffered diagnostics even when the CLI exits nonzero.
+            Deferred.doneUnsafe(exited, code === 0 ? Effect.void : Effect.fail(new HarnessError()));
           });
           child.once("close", () => Deferred.doneUnsafe(closed, Effect.void));
           child.stdin.on("error", fail);

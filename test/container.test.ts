@@ -19,6 +19,7 @@ const config: RunConfig = { runId: "demo", model: "gpt-6.3-astra", harness: "cod
 
 async function setup(t: TestContext, run: HarnessAdapter["run"]) {
   const app = createContainerServer(secret, {
+    agy: Layer.succeed(Harness, { kind: "agy", run }),
     codex: Layer.succeed(Harness, { kind: "codex", run }),
     "claude-sdk": Layer.succeed(Harness, { kind: "claude-sdk", run }),
   });
@@ -131,8 +132,9 @@ test("Worker selects all three profiles and consumes normalized NDJSON plus mask
   }));
   for (const containerProfile of ["dev", "minimal", "browser-office"]) {
     const events: NormalizedRunEvent[] = [], trace: unknown[] = [];
-    const harness = containerProfile === "dev" ? "codex" : "claude-sdk";
-    const body: RunConfig = { ...config, harness, model: harness === "codex" ? config.model : "claude-sonnet-5-5",
+    const harness = containerProfile === "dev" ? "codex" : containerProfile === "minimal" ? "agy" : "claude-sdk";
+    const body: RunConfig = { ...config, harness, model: harness === "codex" ? config.model
+      : harness === "agy" ? "gemini-4-neon-low" : "claude-sonnet-5-5",
       containerProfile, allowShell: containerProfile !== "minimal" };
     const summary = await Effect.runPromise(runHarness({ config: body, environment: { ...environment, imageRef: body.containerProfile }, apiKey, trace: v => trace.push(v) }, e => events.push(e))
       .pipe(Effect.provide(CloudflareContainerHarnessLayer(harness, env))));
@@ -193,6 +195,7 @@ test("restricted HTTPS pins origins per turn, unrestricted still denies HTTP and
   const approved = egress({ ...config, mcpServers: [{ name: "tools", url: absolute.href, bearerToken: "test" }] }, environment);
   assert(permits(absolute, approved));
   assert(!permits(absolute, narrow));
+  assert.deepEqual(egress({ ...config, harness: "agy" }, environment).hosts, ["generativelanguage.googleapis.com"]);
   assert.deepEqual(egress({ ...config, harness: "claude-sdk" }, environment).hosts, ["api.anthropic.com"]);
   assert.deepEqual(webhookStart("minimal", secret), { image: "minimal", enableInternet: true,
     instance: "standard-1", env: { RUNNER_SECRET: secret, WEBHOOK_ONLY: "1" } });

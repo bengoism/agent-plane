@@ -54,7 +54,8 @@ Copy the Hyperdrive ID. Keep the owner URL out of Cloudflare.
 ## 3. Upload Worker secrets
 
 Upload only the three platform secrets below. Accept creation of the draft
-Worker on first use. Supply the two optional provider defaults with
+Worker on first use. Supply optional provider defaults with
+`npx wrangler secret put GEMINI_API_KEY`,
 `npx wrangler secret put CODEX_API_KEY` and `npx wrangler secret put ANTHROPIC_API_KEY`
 only if projects should be able to run on platform credentials.
 

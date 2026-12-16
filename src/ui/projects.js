@@ -1,4 +1,4 @@
-import { button, copy, el, group, heading, link, metric, request, status } from "./dom.js";
+import { button, copy, el, fields, group, openDialog, heading, link, metric, request, status } from "./dom.js";
 
 export function projects({ main, signal, problem }) {
   const content = group("projects");
@@ -6,23 +6,7 @@ export function projects({ main, signal, problem }) {
   const adminApi = (path, method, data) => request(path, signal, method, data);
   const projectApi = (path = "", method, data) => adminApi("/v1/projects" + path, method, data);
 
-  function modal(title) {
-    const dialog = el("dialog");
-    const heading = el("h2", title);
-    heading.id = "dialog-title";
-    dialog.setAttribute("aria-labelledby", heading.id);
-    dialog.append(heading);
-    function clear() {
-      signal.removeEventListener("abort", clear);
-      dialog.onclose = null;
-      dialog.replaceChildren();
-      dialog.remove();
-    }
-    dialog.onclose = clear;
-    signal.addEventListener("abort", clear, { once: true });
-    document.body.append(dialog);
-    return dialog;
-  }
+  const modal = title => openDialog(title, signal);
 
   function showSecrets(reply) {
     const dialog = modal("Save your credentials");
@@ -58,20 +42,6 @@ export function projects({ main, signal, problem }) {
     dialog.append(el("p", "The current credential for " + p.slug + " will stop working immediately."), error,
       group("actions", button("Cancel", () => dialog.close()), confirm));
     dialog.showModal();
-  }
-
-  function fields(form) {
-    return function field(key, label, value, type = "text", values) {
-      const wrap = el("label", label);
-      const input = el(values ? "select" : type === "textarea" ? "textarea" : "input");
-      if (values) input.append(...values.map(v => new Option(v, v)));
-      else if (type !== "textarea") input.type = type;
-      input.name = key;
-      input.value = value ?? "";
-      wrap.append(input);
-      form.append(wrap);
-      return input;
-    };
   }
 
   function editProject(environments, p) {
@@ -116,6 +86,7 @@ export function projects({ main, signal, problem }) {
     if (p) form.append(el("small", "Leave blank to keep saved values. Select Clear to remove one.", "wide"));
     const credentials = [
       ["codexApiKey", "Codex API key"], ["anthropicApiKey", "Anthropic API key"],
+      ["geminiApiKey", "Gemini API key"],
       ["managedAgentId", "Managed agent ID"], ["managedEnvironmentId", "Managed environment ID"],
     ];
     for (const [key, title] of credentials) {
@@ -184,13 +155,14 @@ export function projects({ main, signal, problem }) {
     content.replaceChildren(heading("Projects", button("New project", () => editProject(environments), "primary")), grid);
     if (!items.length) grid.append(el("p", "Create a project to issue your first API key.", "empty panel"));
     for (const p of items) {
-      const { codexByok, anthropicByok, anthropicManaged } = p.providers;
+      const { codexByok, geminiByok, anthropicByok, anthropicManaged } = p.providers;
       const spend = usd.format(p.monthSpendUsd);
       const card = group("panel project",
         group("heading", el("h2", p.name), status(p.status), button("Edit", () => editProject(environments, p))),
         group("context", link(p.slug, "/ui?project=" + encodeURIComponent(p.slug)), p.defaultProfile,
           el("code", p.apiKeyPrefix ? p.apiKeyPrefix + "…" : "No prefix")),
         group("providers", metric("Codex", codexByok ? "BYOK" : "Platform"),
+          metric("Gemini", geminiByok ? "BYOK" : "Platform"),
           metric("Anthropic", anthropicByok ? "BYOK" : "Platform"), metric("Managed", anthropicManaged ? "Configured" : "Off")),
         metric("This month · UTC", spend + (p.monthlyBudgetUsd ? " of " + usd.format(p.monthlyBudgetUsd) : " · No limit")));
       if (p.monthlyBudgetUsd && p.monthSpendUsd >= 0.8 * p.monthlyBudgetUsd) card.lastChild.classList.add("err");

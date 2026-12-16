@@ -1,11 +1,11 @@
 import { timingSafeEqual } from "node:crypto";
 import { Cause, Effect, Layer, ManagedRuntime, Option, Schema as S } from "effect";
-import { decode, label } from "../contracts/index.ts";
+import { decode, label, RunContract } from "../contracts/index.ts";
 import { AuthError, ForbiddenError, NotFoundError, ValidationError, StorageError, PayloadTooLargeError,
   ContentTypeError, type CryptoError, type MonthlyBudgetExceededError, type ProviderUnavailableError, type ConflictError, type UnavailableError, type WebhookSsrfError,
   type WebhookDeliveryError, type McpProxyError, type HarnessError } from "../errors.ts";
 import { statuses, type Run, ControlPlaneStore, TraceBlobStore } from "../storage/index.ts";
-import { hash, message, type Options } from "./config.ts";
+import { hash, message, models, type Options } from "./config.ts";
 import { ControlPlane, recover } from "./control-plane.ts";
 import { environmentRequest } from "./environments.ts";
 import { projectRequest } from "./projects.ts";
@@ -13,7 +13,7 @@ import { WebhookDispatcher } from "./dispatcher.ts";
 
 const filters = S.Struct({
   project: S.optionalKey(label), status: S.optionalKey(S.Literals(statuses)),
-  harness: S.optionalKey(S.Literals(["codex", "claude-sdk", "anthropic-managed"])),
+  harness: S.optionalKey(RunContract.fields.harness),
   evalGroupId: S.optionalKey(label), limit: S.optionalKey(S.String.check(S.isPattern(/^[1-9]\d{0,2}$/))),
 });
 
@@ -201,7 +201,7 @@ export async function createFetchHandler(options: Options,
       const query = yield* decode(filters, Object.fromEntries(searchParams));
       if (project && query.project) return yield* new ValidationError({ message: "Invalid filter" });
       const runs = yield* store.list({ ...query, project: project?.slug ?? query.project, limit: Number(query.limit ?? 100) });
-      return json(200, { projects: admin ? (yield* store.projects()).map(p => p.slug) : undefined, runs: runs.map(view) });
+      return json(200, { models: admin ? models : undefined, projects: admin ? (yield* store.projects()).map(p => p.slug) : undefined, runs: runs.map(view) });
     }
     const group = path.match(/^\/v1\/evals\/([\w-]{1,80})$/)?.[1];
     if (get && group) {

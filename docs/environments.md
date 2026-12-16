@@ -7,7 +7,7 @@ Changes affect new runs and follow-up turns. A running turn keeps its initial po
 
 | Slug | Image | Initial tier | HTTPS | Shell |
 | --- | --- | --- | --- | --- |
-| `minimal` | [runner-base](../containers/runner-base/Dockerfile) with Node, CA certificates, Codex CLI and Claude Agent SDK | standard-1 | restricted | off |
+| `minimal` | [runner-base](../containers/runner-base/Dockerfile) with Node, CA certificates, Codex CLI, Antigravity CLI and Claude Agent SDK | standard-1 | restricted | off |
 | `dev` | [runner-dev](../containers/runner-dev/Dockerfile) adds Git, Python 3, uv, curl, jq, ripgrep, unzip, zip and file | standard-2 | restricted | on |
 | `browser-office` | [runner-browser-office](../containers/runner-browser-office/Dockerfile) includes the dev tools plus [browser, office and graphics tools](#browser-and-office-tools) | standard-3 | restricted | on |
 
@@ -18,7 +18,7 @@ writes** checkbox sets `allowShell` for every project using the environment.
 Only administrators can change it. The control plane reads it at the start of
 each turn. The public run and message endpoints reject an `allowShell` field.
 
-With shell enabled, Codex and Claude SDK start in a fresh writable workspace
+With shell enabled, Codex, Antigravity CLI and Claude SDK start in a fresh writable workspace
 separate from their private configuration directory. Both directories are
 removed after the turn. Send files through an approved MCP tool before the
 turn ends. Follow-ups get a new workspace.
@@ -29,6 +29,18 @@ namespaces required by bubblewrap. Claude SDK pre-approves Bash, Read, Write,
 Edit, Glob and Grep with `dontAsk`. With shell off, Codex uses low reasoning
 and a read-only sandbox with the shell tool disabled. Claude SDK keeps only
 Agent and the configured MCP tools.
+
+Antigravity CLI uses [permissions.deny](https://antigravity.google/docs/permissions)
+in the temporary settings file. With shell off, `command(*)`, `read_file(*)`,
+`write_file(*)`, `read_url(*)` and `execute_url(*)` block terminal, file and URL
+actions even in noninteractive mode. The MCP proxy remains available.
+Restricted Cloudflare runners allow Gemini requests to
+`https://generativelanguage.googleapis.com`.
+
+The base image includes agy 1.5.30 for Linux amd64 and arm64. A separate
+build stage checks the archive SHA-256 before extraction. Only the executable
+(329 MiB on amd64) enters the runner. The resulting amd64 base image fits the
+[standard-1 disk limit](https://developers.cloudflare.com/containers/platform-details/limits/) of 8 GB.
 
 Cloudflare runs each turn in a disposable microVM. The agent shares a user
 with the runner and can access credentials inside it. Compose reuses that
@@ -61,7 +73,7 @@ The handler checks each request and returns redirects to the client for a
 fresh decision. A wider policy can expose run data to additional destinations.
 
 For HTTPS interception, set `NODE_EXTRA_CA_CERTS` to a readable PEM file
-on the runner. Cloudflare supplies this setting automatically. Codex and
+on the runner. Cloudflare supplies this setting automatically. Codex, Antigravity CLI and
 Claude SDK keep the extra roots for Node and combine them with
 `/etc/ssl/certs/ca-certificates.crt` when present. Each turn sets
 `SSL_CERT_FILE`, `CURL_CA_BUNDLE` and `REQUESTS_CA_BUNDLE` to the same

@@ -157,3 +157,12 @@ test("a background launch does not end the subagent Waterfall bar", () => {
   assert.equal(threads[0].duration, 1500);
   assert.equal(threads[0].end, 2000);
 });
+
+test("Antigravity command previews use the CLI command and retain denied status", () => {
+  const events = frames({ type: "tool.started", tool: "run_command", callId: "c", payload: '{"CommandLine":"echo OK"}' },
+    { type: "tool.completed", tool: "run_command", callId: "c", ok: false, durationMs: 14 });
+  const { steps } = build({ ...run, harness: "agy" }, events);
+  assert.equal(steps[0].kind, "bash");
+  assert.equal(steps[0].title, "echo OK");
+  assert.equal(steps[0].failed, true);
+});

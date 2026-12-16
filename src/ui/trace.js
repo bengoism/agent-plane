@@ -23,7 +23,7 @@ export async function decodeTrace(blob, signal) {
 
 export function rawRow(frame, index, provider) {
   const number = provider ? index + 1 : frame.seq;
-  const label = typeof frame?.type === "string" ? frame.type : "trace";
+  const label = typeof frame?.type === "string" ? frame.type : typeof frame?.event === "string" ? frame.event : "trace";
   const text = JSON.stringify(frame);
   let preview = text;
   if (!provider) {

@@ -62,7 +62,7 @@ async function setup(t: TestContext, local = false, run: HarnessAdapter["run"] =
       apiKeyHash: hash(apiKey), apiKeyPrefix: "", mcpUrls: ["https://example.test/mcp"], webhookUrl: null,
       webhookSecretEnc: await Effect.runPromise(seal(key, slug, "webhook_secret", secrets[2]!)),
       monthlyBudgetNanos: null, monthSpendNanos: 0, providerKeysEnc: null, revision: 0, createdAt: "", updatedAt: "",
-      providers: { codexByok: false, anthropicByok: false, anthropicManaged: false },
+      providers: { codexByok: false, geminiByok: false, anthropicByok: false, anthropicManaged: false },
     }));
   }
   const options: Options = { encryptionKey: key, allowLocalWebhooks: local,
@@ -515,7 +515,7 @@ test("SDK thread events and a safe API error cross the runner boundary, storage 
     },
     close() {},
   }));
-  const runner = createContainerServer(secret, { codex: options.adapters.codex!, "claude-sdk": sdk });
+  const runner = createContainerServer(secret, { codex: options.adapters.codex!, "claude-sdk": sdk, agy: sdk });
   t.after(() => runner.close());
   runner.server.listen(0, "127.0.0.1");
   await once(runner.server, "listening");
@@ -538,4 +538,25 @@ test("SDK thread events and a safe API error cross the runner boundary, storage 
   for (const value of [secret, options.platform!.anthropicApiKey!, "Internal exception"]) {
     assert(!JSON.stringify([run, stream]).includes(value));
   }
+});
+
+test("agy exposes its model catalog to the Inspector and assembles only main-thread answers", async t => {
+  const { call, start, events, admin, options } = await setup(t);
+  const key = randomUUID();
+  options.platform!.geminiApiKey = key;
+  options.adapters.agy = Layer.succeed(Harness, { kind: "agy", run: (ctx, emit) => Effect.sync(() => {
+    assert.equal(ctx.apiKey, key);
+    const { runId } = ctx.config;
+    for (const [seq, text] of ["first ", "child", key].entries()) {
+      emit({ runId, type: "text", seq: seq + 1, ts: "", text, parentCallId: seq === 1 ? "agent" : undefined });
+    }
+    return { runId, outcome: "completed" as const, durationMs: 42, usage };
+  }) });
+  const catalog = await (await call("/v1/admin/runs", admin)).json();
+  assert.equal(catalog.models.agy.length, 11);
+  const path = await start({ ...spec, harness: "agy", model: catalog.models.agy[0] });
+  assert(!JSON.stringify(await events(path)).includes(key));
+  const result = await (await call(path)).json();
+  assert.equal(result.finalText, "first [redacted]");
+  assert.equal(result.usage.costUsdNanos, usage.costUsdNanos);
 });

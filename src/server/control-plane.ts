@@ -76,6 +76,7 @@ function cleanup(store: ControlPlaneStore, adapter: HarnessLayer | undefined, ha
 const resolveHarness = Effect.fnUntraced(function*(options: Options, project: ProjectRecord, kind: Run["harness"]) {
   const keys = yield* providerKeys(options.encryptionKey, project);
   const apiKey = kind === "codex" ? keys.codexApiKey ?? options.platform?.codexApiKey
+    : kind === "agy" ? keys.geminiApiKey ?? options.platform?.geminiApiKey
     : keys.anthropicApiKey ?? options.platform?.anthropicApiKey;
   if (!apiKey) return yield* new ProviderUnavailableError();
   const { managedAgentId: agentId, managedEnvironmentId: environmentId } = keys;
@@ -226,7 +227,10 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
         case "error": run.errorMessage = mask(event.message, secrets); return;
         case "tool.started": run.toolCalls++; break;
         case "text":
-          if (event.parentCallId === undefined) run.finalText = mask(event.text, secrets);
+          if (event.parentCallId === undefined) {
+            const previous = harness === "agy" ? run.finalText ?? "" : "";
+            run.finalText = mask(previous + event.text, secrets);
+          }
           break;
       }
       append(sanitize(event, secrets));

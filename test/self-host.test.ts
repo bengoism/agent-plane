@@ -24,8 +24,11 @@ test("self-host requires admin, runtime login, encryption and private runner con
   assert.equal(options.localInspector, false);
   assert.equal(options.adminToken, env.ADMIN_TOKEN);
   assert.deepEqual([port, host, dir], [8787, "0.0.0.0", "/data/traces"]);
-  const custom = await read({ RUNNER_ENVIRONMENTS: env.RUNNER_ENVIRONMENTS + ",data-py=http://python:8080",
+  const gemini = crypto.randomUUID();
+  const custom = await read({ GEMINI_API_KEY: gemini, RUNNER_ENVIRONMENTS: env.RUNNER_ENVIRONMENTS + ",data-py=http://python:8080",
     PUBLIC_ORIGIN: "https://plane.example.org" });
+  assert.equal(custom.options.platform.geminiApiKey, gemini);
+  assert(custom.options.adapters.agy);
   const value = { slug: "data-py", name: "Data", imageRef: "minimal", enabled: true, allowShell: false,
     resourceTier: "standard-1", egressMode: "restricted", allowedHosts: [] } as const;
   assert(!options.runnerAvailable(value));
@@ -38,7 +41,7 @@ test("self-host requires admin, runtime login, encryption and private runner con
     { DATABASE_URL: env.DATABASE_URL + "?user=postgres" }, { PUBLIC_ORIGIN: "http://proxy" },
     { RUNNER_ENVIRONMENTS: "aa=http://user:pass@runner" }, { RUNNER_ENVIRONMENTS: "aa=file:///tmp" },
     { RUNNER_ENVIRONMENTS: "aa=http://a,aa=http://b" }, { RUNNER_ENVIRONMENTS: "a_a=http://a" },
-    { RUNNER_ENVIRONMENTS: "aa=https://runner/path" }, { ADMIN_TOKEN: " " }, { CODEX_API_KEY: "test\n" },
+    { RUNNER_ENVIRONMENTS: "aa=https://runner/path" }, { ADMIN_TOKEN: " " }, { CODEX_API_KEY: "test\n" }, { GEMINI_API_KEY: "invalid key" },
   ]) await assert.rejects(read(changes), new RegExp(Object.keys(changes)[0]!));
 });
 

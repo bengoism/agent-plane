@@ -1,4 +1,4 @@
-import { api, el, evalLink, group, heading, link, request, search, status } from "./dom.js";
+import { api, button, el, fields, openDialog, evalLink, group, heading, link, request, search, status } from "./dom.js";
 import { dur, money, stamp, title, tok } from "./format.js";
 
 const statuses = ["running", "completed", "failed", "cancelled", "budget_exceeded"];
@@ -34,6 +34,57 @@ function row(run) {
   if (failed(run)) item.classList.add("bad");
   item.append(name, status(run.status), model, el("span", dur(run.durationMs), "r dur"), cost, started);
   return item;
+}
+
+function startDialog(models, signal) {
+  const dialog = openDialog("New run", signal);
+  const form = el("form");
+  form.autocomplete = "off";
+  const field = fields(form);
+  const harness = field("harness", "Harness", "agy", "", Object.keys(models));
+  const model = field("model", "Model", "", "", []);
+  harness.onchange = () => model.replaceChildren(...models[harness.value].map(id => new Option(id, id)));
+  harness.onchange();
+  const key = field("projectKey", "Project API key", "", "password");
+  key.required = true;
+  key.autocomplete = "new-password";
+  key.parentElement.className = "wide";
+  const prompt = field("prompt", "Prompt", "", "textarea");
+  prompt.parentElement.className = "wide";
+  prompt.rows = 4;
+  prompt.required = true;
+  const max = field("maxUsd", "Stop threshold · USD", "0.25", "number");
+  max.min = max.step = "0.01";
+  max.required = true;
+  const timeout = field("timeout", "Timeout · seconds", "60", "number");
+  timeout.min = "1";
+  timeout.max = "2147483";
+  timeout.required = true;
+  const error = el("div", "", "wide error");
+  error.setAttribute("role", "alert");
+  const submit = el("button", "Start run", "primary");
+  form.append(el("small", "This run uses the project’s environment and may incur charges.", "wide"),
+    error, group("actions wide", button("Cancel", () => dialog.close()), submit));
+  form.onsubmit = async event => {
+    event.preventDefault();
+    submit.disabled = true;
+    const maxUsd = max.valueAsNumber;
+    const budget = { maxUsd, softWarnUsd: Math.round(maxUsd * 8e8) / 1e9, timeoutMs: timeout.valueAsNumber * 1000 };
+    try {
+      // The admin session cannot submit runs. Use the project credential once.
+      const response = await fetch("/v1/runs", { method: "POST", signal, redirect: "error", credentials: "omit",
+        headers: { authorization: "Bearer " + key.value.trim(), "content-type": "application/json" },
+        body: JSON.stringify({ harness: harness.value, model: model.value, prompt: prompt.value, budget }) });
+      const reply = await response.json();
+      if (!response.ok) throw new Error(reply.error ?? "Request failed");
+      if (dialog.open && !signal.aborted) location.assign("/ui/runs/" + encodeURIComponent(reply.runId));
+    } catch (e) {
+      error.textContent = e.message;
+      submit.disabled = false;
+    } finally { key.value = ""; }
+  };
+  dialog.append(form);
+  dialog.showModal();
 }
 
 export async function list({ main, signal, problem }) {
@@ -81,10 +132,12 @@ export async function list({ main, signal, problem }) {
     const current = ++version;
     const filters = new URLSearchParams(params);
     filters.delete("q");
-    const { runs, projects } = await request(api + "runs?" + filters, signal);
+    const { runs, projects, models } = await request(api + "runs?" + filters, signal);
     if (current !== version || signal.aborted) return;
     if (form.childElementCount === 1) {
-      for (const [key, values] of [["status", statuses], ["harness", ["codex", "claude-sdk", "anthropic-managed"]], ["project", projects]]) {
+      launch.disabled = false;
+      launch.onclick = () => startDialog(models, signal);
+      for (const [key, values] of [["status", statuses], ["harness", Object.keys(models)], ["project", projects]]) {
         const select = el("select");
         select.setAttribute("aria-label", key);
         select.append(new Option("All " + (key === "status" ? "statuses" : key === "harness" ? "harnesses" : "projects"), ""),
@@ -98,7 +151,9 @@ export async function list({ main, signal, problem }) {
     render();
   }
 
-  main.replaceChildren(heading("Runs"), lead, form, grid);
+  const launch = button("New run", null, "primary");
+  launch.disabled = true;
+  main.replaceChildren(heading("Runs", launch), lead, form, grid);
   await load();
   if (signal.aborted) return;
   const timer = setInterval(() => { if (!document.hidden) load().catch(problem); }, 5000);

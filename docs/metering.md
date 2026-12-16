@@ -21,6 +21,9 @@ independently of any negotiated rates or provider invoice.
 | --- | ---: | ---: | ---: | ---: |
 | `gpt-6.3-astra` up to 272,000 input | 8,000 | 400 | 10,000 | 40,000 |
 | `gpt-6.3-astra` above 272,000 input | 16,000 | 800 | 20,000 | 60,000 |
+| Gemini 4 Hydrogen | 1,500 | 75 | — | 7,500 |
+| Gemini 4 Neon | 3,000 | 150 | — | 15,000 |
+| Gemini 4 Carbon | 4,000 | 200 | — | 20,000 |
 | `claude-opus-5-5` | 4,000 | 200 | 5,000 (5m) / 8,000 (1h) | 20,000 |
 | `claude-sonnet-5-5` | 2,000 | 100 | 2,500 (5m) / 4,000 (1h) | 10,000 |
 | [`claude-haiku-4-5`](https://platform.claude.com/docs/en/about-claude/pricing) (SDK helpers only) | 1,000 | 100 | 1,250 (5m) / 2,000 (1h) | 5,000 |
@@ -54,6 +57,25 @@ does not report write TTL. One JSONL turn can contain several model requests.
    only the amount by which JSONL exceeds OTLP, using normal rates through
    272,000 total turn input tokens and conservative long-context rates above that.
 
+## Antigravity CLI
+
+[Gemini API standard prices](https://ai.google.dev/gemini-api/docs/pricing)
+apply across effort levels and context lengths. The estimate excludes
+grounding and other non-token charges. Recheck cache-write metering before
+[Google’s announced pricing change](https://ai.google.dev/gemini-api/docs/caching#gemini-4-caching-pricing-changes)
+on January 12, 2027. Local OAuth runs show the equivalent
+token cost even when billed through a subscription.
+
+In [agy 1.5.30 NDJSON](https://antigravity.google/docs/cli/headless),
+`input_tokens` excludes `cache_read_tokens` and `output_tokens` already
+includes `thinking_tokens`. Each completed step contributes once. The
+terminal result reconciles the cumulative total. The adapter checks both
+against the budget and revokes MCP before terminating the process group.
+Text is assembled per step before masking. The CLI can report a thinking
+count without thought text and a subagent invocation without child steps
+or token counts. In those cases thread details and costs are limited to
+what the CLI reports. Unreported subagent work may incur additional charges.
+
 ## Claude SDK and Managed Agents
 
 Claude reports uncached input separately. Both adapters add reads and writes
@@ -78,7 +100,7 @@ for Opus or 1,500 for [Sonnet 5.5](https://platform.claude.com/docs/en/models/so
 
 The coordinator emits `budget.warning` at the observed `softWarnUsd`
 threshold. At or above the effective ceiling it stops the harness and records
-`budget.exceeded`. A follow-up gets a new timeout. Codex and SDK receive
+`budget.exceeded`. A follow-up gets a new timeout. Codex, agy and SDK receive
 the remaining run budget. Managed sessions retain cumulative usage.
 
 - **Codex** revokes MCP, sends SIGTERM to the process group, checks every
