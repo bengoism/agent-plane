@@ -1,7 +1,7 @@
 import { Effect } from "effect";
 import { CryptoError } from "../errors.ts";
 
-type Field = "webhook_secret" | "provider_keys";
+type Field = "webhook_secret" | "provider_keys" | "continuation";
 const encoder = new TextEncoder();
 const wrap = <A>(task: () => Promise<A>) => Effect.tryPromise({ try: task, catch: () => new CryptoError() });
 

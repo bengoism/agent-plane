@@ -1,7 +1,7 @@
 ARG BASE_IMAGE=agent-plane-runner-base:local
 FROM ${BASE_IMAGE}
 USER root
-COPY --from=ghcr.io/astral-sh/uv:0.9.18 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.9.18@sha256:5713fa8217f92b80223bc83aac7db36ec80a84437dbc0d04bbc659cae030d8c9 /uv /usr/local/bin/uv
 ENV NODE_PATH=/usr/local/lib/node_modules \
     CHROMIUM_PATH=/usr/bin/chromium \
     PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
@@ -23,11 +23,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && find /usr/lib/python3* -name __pycache__ -type d -prune -exec rm -rf {} +
 
 # Both Playwright bindings use the runner's Node executable.
+COPY containers/runner-browser-office/requirements.lock /tmp/requirements.lock
 RUN uv pip install --no-cache --system --break-system-packages \
-    playwright==1.66.0 python-pptx python-docx pillow pypdf matplotlib numpy pandas openpyxl cairosvg fonttools \
-    opencv-python-headless==5.1.0.95 vl-convert-python==1.9.0.post1 altair==6.4.0 \
+    --require-hashes --no-deps --only-binary :all: -r /tmp/requirements.lock \
  && mv /usr/local/bin/playwright /usr/local/bin/playwright-python \
- && npm install --global --no-audit --no-fund playwright@1.66.0 \
+ && npm install --global --ignore-scripts --no-audit --no-fund playwright@1.66.0 \
  && npm cache clean --force \
  && packages=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))') \
  && ln -sf /usr/local/bin/node "$packages/playwright/driver/node" \

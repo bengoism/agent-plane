@@ -53,9 +53,9 @@ from the checkout. The adapter runs the binary in a temporary home against
 loopback Gemini and MCP fixtures with synthetic credentials. The test checks
 tool denials, an allowed MCP call and a successful final response.
 
-The base image includes agy 1.5.30 for Linux amd64 and arm64. A separate
+The base image includes agy 1.5.32 for Linux amd64 and arm64. A separate
 build stage checks the archive SHA-256 before extraction. Only the executable
-(329 MiB on amd64) enters the runner. The resulting amd64 base image fits the
+(339 MiB on amd64) enters the runner. The resulting amd64 base image fits the
 [standard-1 disk limit](https://developers.cloudflare.com/containers/platform-details/limits/) of 8 GB.
 
 Cloudflare runs each turn in a disposable microVM. The agent shares a user
@@ -110,7 +110,7 @@ For a different package, change the last argument to `uv pip install`.
 ```dockerfile
 FROM agent-plane-runner-base:local
 USER root
-COPY --from=ghcr.io/astral-sh/uv:0.9.18 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.9.18@sha256:5713fa8217f92b80223bc83aac7db36ec80a84437dbc0d04bbc659cae030d8c9 /uv /usr/local/bin/uv
 RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/* && uv pip install --no-cache --system --break-system-packages openpyxl
 USER node
 ```

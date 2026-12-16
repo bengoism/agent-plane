@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
+import { cleanTrace, maxStoredBytes, truncated } from "./trace.ts";
 import { Effect, Layer } from "effect";
 import { StorageError } from "../errors.ts";
 import { TraceBlobStore } from "./index.ts";
@@ -25,12 +27,12 @@ export class LocalBlobs implements TraceBlobStore {
     return join(dir, "raw.ndjson.gz");
   }
 
-  put(key: string, gzip: Uint8Array) {
+  put(key: string, gzip: Uint8Array, secrets: readonly string[] = []) {
     return file(async signal => {
       const path = await this.path(key, true);
       const tmp = path + "." + randomUUID();
       try {
-        await writeFile(tmp, gzip, { mode: 0o600, flag: "wx", signal });
+        await writeFile(tmp, cleanTrace(gzip, secrets), { mode: 0o600, flag: "wx", signal });
         await rename(tmp, path);
       } finally { await rm(tmp, { force: true }); }
     });
@@ -40,7 +42,9 @@ export class LocalBlobs implements TraceBlobStore {
     return file(async signal => {
       try {
         const path = await this.path(key, false);
-        if (!(await lstat(path)).isFile()) throw new StorageError();
+        const stat = await lstat(path);
+        if (!stat.isFile()) throw new StorageError();
+        if (stat.size > maxStoredBytes) return gzipSync(truncated);
         return await readFile(path, { signal });
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;

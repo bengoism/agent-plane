@@ -1,18 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { Cause, Context, Deferred, Effect, Exit, Fiber, FiberSet, Layer, Option, Queue, Semaphore } from "effect";
-import { decode, type EventBody, type NormalizedRunEvent, type Outcome, type RunConfig,
+import { decode, RunContract, type EventBody, type NormalizedRunEvent, type Outcome, type RunConfig,
   type RunSummary, type Usage } from "../contracts/index.ts";
 import { AuthError, BudgetExceededError, CapacityError, ConflictError, HarnessError, RunTimeoutError, StorageError,
   ForbiddenError, MonthlyBudgetExceededError, ProviderUnavailableError, UnavailableError, ValidationError } from "../errors.ts";
 import { emptyUsage } from "../contracts/usage.ts";
-import { mask, redact } from "../runner/redact.ts";
-import { Harness, runHarness, type HarnessLayer, type RunError } from "../runner/harness.ts";
+import { mask, maskKnownSecrets, redact } from "../runner/redact.ts";
+import { Harness, runHarness, type HarnessLayer, type RunContext, type RunError } from "../runner/harness.ts";
 import { ControlPlaneStore, TraceBlobStore, type CleanupHandle, type ProjectRecord, type Run } from "../storage/index.ts";
 import { TraceBuffer } from "../storage/trace.ts";
 import { capacity, create, hash, validateInput, type Options } from "./config.ts";
 import { AnthropicManagedHarnessAdapter } from "../runner/anthropic-managed-adapter.ts";
-import { open } from "../storage/crypto.ts";
+import { open, seal } from "../storage/crypto.ts";
 import type { Environment } from "../contracts/environments.ts";
 import { requireEnvironment } from "./environments.ts";
 import { providerKeys } from "./projects.ts";
@@ -28,13 +28,23 @@ interface Job {
   secrets: string[];
   vault?: string;
   hook?: (event: Notification) => void;
-  busy: boolean;
   cancelled?: boolean;
   finalizing?: boolean;
   worker?: Fiber.Fiber<RunSummary, RunError>;
-  expiry?: Fiber.Fiber<void>;
   trace: TraceBuffer;
 }
+
+// Only encrypted follow-up input survives a turn. In particular, never
+// cache a managed adapter, which closes over its provider key.
+interface IdleSession {
+  projectId: string;
+  run: Run;
+  vault?: string;
+  continuation: Uint8Array;
+  expiry?: Fiber.Fiber<void>;
+}
+
+const maxIdleSessions = 64;
 
 function cumulative(base: Usage, turn: Usage): Usage {
   const total = emptyUsage();
@@ -116,6 +126,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
   const blobs = yield* TraceBlobStore;
   const webhooks = yield* WebhookDispatcher;
   const jobs = new Map<string, Job>();
+  const sessions = new Map<string, IdleSession>();
   // One coordinator owns this database. Serialize only admission, never execution.
   const admissions = new Map<string, Semaphore.Semaphore>();
   function admission(id: string) {
@@ -136,6 +147,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
   const pending = yield* FiberSet.make<void, never>();
   const spawn = yield* FiberSet.runtime(pending)();
   const timers = yield* FiberSet.make<void, never>();
+  const schedule = yield* FiberSet.runtime(timers)();
   let closed = false;
 
   function release(job: Job, interrupt: boolean) {
@@ -144,6 +156,30 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     return cleanup(store, adapter, { runId: run.id, session: run.externalSessionId ?? "", vault }, interrupt, run.project).pipe(Effect.asVoid);
   }
 
+  const releaseSession = Effect.fnUntraced(function*({ run, vault }: IdleSession) {
+    if (!run.externalSessionId && !vault) return;
+    const [project] = yield* store.projects({ slug: run.project });
+    const adapter = project && Option.getOrUndefined(yield* resolveHarness(options, project, run.harness).pipe(Effect.option))?.adapter;
+    yield* cleanup(store, adapter, { runId: run.id, session: run.externalSessionId ?? "", vault }, false, run.project);
+  }, Effect.catch(() => Effect.logWarning("Managed cleanup pending")));
+
+  function expire(session: IdleSession, early = false) {
+    return admission(session.projectId)(Effect.gen(function*() {
+      const id = session.run.id;
+      if (sessions.get(id) !== session || (early && sessions.size <= maxIdleSessions)) return;
+      sessions.delete(id);
+      if (early && session.expiry) yield* Fiber.interrupt(session.expiry);
+      yield* releaseSession(session);
+    }).pipe(Effect.uninterruptible));
+  }
+
+  // A resumed session leaves the map and returns at the newest position.
+  const remember = Effect.fnUntraced(function*(session: IdleSession) {
+    sessions.set(session.run.id, session);
+    session.expiry = schedule(Effect.sleep("24 hours").pipe(Effect.andThen(expire(session))));
+    while (sessions.size > maxIdleSessions) yield* expire(sessions.values().next().value!, true);
+  });
+
   // Serialize project writes with admission. Never combine an old hosted
   // session or vault with a new account, agent or environment.
   const saveProject = (project: ProjectRecord, managedChanged: boolean) =>
@@ -151,20 +187,19 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
       if (managedChanged) {
         const [current] = yield* store.projects({ slug: project.slug });
         if (!current || current.revision !== project.revision) return false;
-        const hosted = [...jobs.values()].filter(job =>
-          job.projectId === project.id && job.run.harness === "anthropic-managed");
-        if (hosted.some(job => job.busy)) return yield* new ConflictError({ message: "Managed run is active" });
-        for (const job of hosted) {
-          jobs.delete(job.run.id);
-          if (job.expiry) yield* Fiber.interrupt(job.expiry);
+        const hosted = (job: Job | IdleSession) => job.projectId === project.id && job.run.harness === "anthropic-managed";
+        if ([...jobs.values()].some(hosted)) return yield* new ConflictError({ message: "Managed run is active" });
+        for (const session of sessions.values()) {
+          if (!hosted(session)) continue;
+          sessions.delete(session.run.id);
+          if (session.expiry) yield* Fiber.interrupt(session.expiry);
         }
         // Retry durable cleanup under the original identity even when a
         // previous PATCH or restart already removed the in-memory job.
         for (const handle of yield* store.handles(project.slug)) {
           const run = yield* store.get(handle.runId, project.slug);
           if (!run) continue;
-          const adapter = hosted.find(job => job.run.id === run.id)?.adapter ??
-            Option.getOrUndefined(yield* resolveHarness(options, current, run.harness).pipe(Effect.option))?.adapter;
+          const adapter = Option.getOrUndefined(yield* resolveHarness(options, current, run.harness).pipe(Effect.option))?.adapter;
           if (!(yield* cleanup(store, adapter, handle, run.status !== "completed", run.project))) {
             return yield* new ConflictError({ message: "Managed cleanup pending" });
           }
@@ -239,7 +274,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
 
     if (first) yield* store.append(run, { type: "run.started", harness, model, runId, seq: ++run.lastSeq, ts: run.startedAt });
     const prior = harness !== "anthropic-managed" ? base.costUsdNanos : 0;
-    const turn = runHarness({
+    const context: RunContext = {
       config: { ...config, budget: {
         ...config.budget, maxUsd: (maxUsdNanos - prior) / 1e9,
         softWarnUsd: Math.max(1, Math.round(softWarnUsd * 1e9) - prior) / 1e9,
@@ -251,7 +286,8 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
       onSession: (id, vault) => store.saveHandle({ runId, session: id, vault }, run.project).pipe(
         Effect.tap(() => Effect.sync(() => { run.externalSessionId = id; job.vault = vault; }))),
       trace(raw) { job.trace.append(raw, secrets); },
-    }, observe).pipe(
+    };
+    const turn = runHarness(context, observe).pipe(
       Effect.provide(adapter),
       Effect.timeout(config.budget.timeoutMs),
       Effect.catchTag("TimeoutError", () => Effect.fail(new RunTimeoutError())),
@@ -289,6 +325,12 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
       outcome = "failed";
       run.errorMessage = "Trace storage failed";
     }
+    // A rotated key will no longer be on the next turn's redaction list.
+    let continuation: Uint8Array | undefined;
+    if (outcome === "completed") {
+      const prompt = maskKnownSecrets(config.prompt, secrets);
+      continuation = yield* seal(options.encryptionKey, runId, "continuation", JSON.stringify({ ...config, prompt }));
+    }
     run.completedAt = new Date().toISOString();
     const status = outcome === "budget.exceeded" ? "budget_exceeded" : outcome === "timeout" ? "failed" : outcome;
     if (status === "budget_exceeded") {
@@ -302,19 +344,15 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     append({ type: "run.completed", runId, outcome, durationMs: run.durationMs, usage: run.usage });
     Queue.offerUnsafe(writes, null);
     yield* Fiber.join(writer);
-    job.busy = false;
+    jobs.delete(runId);
+    context.apiKey = job.apiKey = "";
+    secrets.length = 0;
+    context.config = job.config = { ...config, prompt: "", mcpServers: [] };
     if (run.status === "budget_exceeded") notify("budget.exceeded");
     notify(run.status === "failed" ? "run.failed" : "run.completed");
-    if (run.status === "completed" && !closed) {
-      job.expiry = yield* FiberSet.run(timers, Effect.sleep("14 days").pipe(
-        Effect.andThen(admission(job.projectId)(Effect.suspend(() => {
-          jobs.delete(runId);
-          return Effect.uninterruptible(release(job, false));
-        })))));
-    } else {
-      jobs.delete(runId);
-      if (!managedClosed) yield* release(job, false);
-    }
+    if (continuation && !closed) {
+      yield* remember({ projectId: job.projectId, run, vault: job.vault, continuation });
+    } else if (!managedClosed) yield* release(job, false);
   });
 
   // Reserve synchronously across project gates before the first durable write.
@@ -330,9 +368,6 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     slots.set(slot, job.projectId);
     yield* publish.pipe(Effect.onError(() => free));
     jobs.set(job.run.id, job);
-    job.busy = true;
-    job.finalizing = false;
-    job.cancelled = false;
     spawn(execute(job).pipe(Effect.catchCause(() => Effect.gen(function*() {
       jobs.delete(job.run.id);
       yield* interrupted(store, job.run.id, job.run.project).pipe(Effect.ignore);
@@ -394,7 +429,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
       };
       const config = { runId: id, harness, model, containerProfile: profile,
         allowShell: environment.allowShell, budget, prompt, mcpServers };
-      const job: Job = { run, environment, projectId: project.id, config, ...ready, trace: new TraceBuffer(), busy: true };
+      const job: Job = { run, environment, projectId: project.id, config, ...ready, trace: new TraceBuffer() };
       if (closed) return yield* new UnavailableError({ message: "Shutting down" });
       yield* launch(job, store.create(run));
       return id;
@@ -403,36 +438,39 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
 
   const message = Effect.fnUntraced(function*(project: ProjectRecord, token: string, id: string, text: string) {
     if (project.status === "suspended") return yield* new ForbiddenError();
-    const job = jobs.get(id);
-    if (!job || job.busy || job.run.status !== "completed" || closed) {
+    const session = sessions.get(id);
+    if (!session || session.projectId !== project.id || closed) {
       return yield* new ConflictError({ message: "No resumable session" });
     }
-    if (job.config.containerProfile !== project.defaultProfile ||
-        job.config.mcpServers.some(server => !project.mcpUrls.includes(server.url))) {
+    const { run, vault } = session;
+    const raw = yield* open(options.encryptionKey, id, "continuation", session.continuation);
+    const config = yield* decode(RunContract, JSON.parse(raw));
+    if (config.containerProfile !== project.defaultProfile ||
+        config.mcpServers.some(server => !project.mcpUrls.includes(server.url))) {
       return yield* new ValidationError({ message: "Invalid request" });
     }
-    const ready = yield* prepare(project, token, job.config);
+    const ready = yield* prepare(project, token, config);
     yield* admission(project.id)(Effect.gen(function*() {
       const current = yield* recheck(project, token);
       const environment = yield* requireEnvironment(current.defaultProfile, options.runnerAvailable, current.slug);
-      const max = yield* limit(current, job.run.harness, job.run.maxUsdNanos, job.run.usage.costUsdNanos);
-      if (job.busy || jobs.get(id) !== job || closed) return yield* new ConflictError({ message: "No resumable session" });
-      const { run, config } = job;
+      const max = yield* limit(current, run.harness, run.maxUsdNanos, run.usage.costUsdNanos);
+      if (sessions.get(id) !== session || closed) return yield* new ConflictError({ message: "No resumable session" });
       const next: Run = { ...run, maxUsdNanos: max, lastSeq: run.lastSeq + 1,
         status: "running", startedAt: new Date().toISOString() };
       if (next.startedAt.slice(0, 7) !== run.startedAt.slice(0, 7)) next.monthBaseNanos = run.usage.costUsdNanos;
       delete next.completedAt;
       delete next.finalText;
-      // Publish the reservation before admitting another turn for this project.
+      const nextConfig = { ...config, allowShell: environment.allowShell, budget: { ...config.budget, maxUsd: max / 1e9,
+        softWarnUsd: Math.min(config.budget.softWarnUsd, max / 1e9) },
+        prompt: run.harness !== "anthropic-managed"
+          ? config.prompt + "\n\nAssistant:\n" + (run.finalText ?? "") + "\n\nUser:\n" + text : text };
+      const job: Job = { ...ready, config: nextConfig, run: next, projectId: project.id, environment, vault, trace: new TraceBuffer() };
+      // Keep the idle session resumable until the reservation is durable.
       yield* launch(job, Effect.gen(function*() {
         yield* store.append(next, { type: "run.started", harness: run.harness, model: run.model,
           runId: id, seq: next.lastSeq, ts: next.startedAt });
-        if (job.expiry) yield* Fiber.interrupt(job.expiry);
-        Object.assign(job, ready, { environment, run: next, secrets: [...new Set([...job.secrets, ...ready.secrets])] });
-        job.config = { ...config, allowShell: environment.allowShell, budget: { ...config.budget, maxUsd: max / 1e9,
-          softWarnUsd: Math.min(config.budget.softWarnUsd, max / 1e9) },
-          prompt: run.harness !== "anthropic-managed"
-            ? config.prompt + "\n\nAssistant:\n" + (run.finalText ?? "") + "\n\nUser:\n" + text : text };
+        sessions.delete(id);
+        if (session.expiry) yield* Fiber.interrupt(session.expiry);
       }));
     }));
   }, Effect.uninterruptible);
@@ -444,7 +482,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
 
   const cancel = Effect.fnUntraced(function*(id: string) {
     const job = jobs.get(id);
-    if (!job?.busy || job.finalizing) return yield* new ConflictError({ message: "Run is not active" });
+    if (!job || job.finalizing) return yield* new ConflictError({ message: "Run is not active" });
     stop(job);
   });
 
@@ -459,14 +497,14 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
 
   yield* Effect.addFinalizer(() => Effect.gen(function*() {
     closed = true;
-    for (const job of jobs.values()) if (job.busy && !job.finalizing) stop(job);
+    for (const job of jobs.values()) if (!job.finalizing) stop(job);
     yield* FiberSet.clear(timers);
     yield* FiberSet.awaitEmpty(pending);
-    yield* Effect.forEach(jobs.values(), job => release(job, false), { concurrency: "unbounded" });
-    jobs.clear();
+    yield* Effect.forEach(sessions.values(), releaseSession, { concurrency: "unbounded" });
+    sessions.clear();
   }));
 
-  return { start, cancel, message, trace, saveProject, idle: FiberSet.awaitEmpty(pending), active: (id: string) => !!jobs.get(id)?.busy };
+  return { start, cancel, message, trace, saveProject, idle: FiberSet.awaitEmpty(pending), active: (id: string) => jobs.has(id) };
 });
 
 export class ControlPlane extends Context.Service<ControlPlane, Effect.Success<ReturnType<typeof makeControlPlane>>>()(

@@ -1,5 +1,6 @@
 import { checkAssets } from "./ui-assets.ts";
 import { Effect, Layer } from "effect";
+import { TestClock } from "effect/testing";
 import { HarnessError, StorageError } from "../src/errors.ts";
 import { ControlPlaneStore, TraceBlobStore } from "../src/storage/index.ts";
 import { test, type TestContext } from "node:test";
@@ -18,7 +19,8 @@ import { AnthropicManagedHarnessAdapter } from "../src/runner/anthropic-managed-
 import { ClaudeSdkHarnessLayer } from "../src/runner/claude-sdk-adapter.ts";
 import { createContainerServer } from "../src/runner/container-server.ts";
 import { HttpContainerHarnessLayer, runnerTransport } from "../src/runner/http-container-harness.ts";
-import { recover } from "../src/server/control-plane.ts";
+import { NodeWebhooks } from "../src/server/webhooks.ts";
+import { ControlPlane, recover } from "../src/server/control-plane.ts";
 import { createControlServer } from "../src/server/http.ts";
 import { encryptionKey, randomSecret, seal } from "../src/storage/crypto.ts";
 import { hash, type Options } from "../src/server/config.ts";
@@ -155,6 +157,79 @@ test("live SSE replay resumes without gaps, duplicate events or waiting for term
   for (const cursor of ["bad", "-1", "999"]) {
     assert.equal((await call(path + "/events", alpha, undefined, { "last-event-id": cursor })).status, 400);
   }
+});
+
+test("finished turns clear credentials and restore MCP with fresh provider keys after rotation", async t => {
+  const turns: RunContext[] = [];
+  const keys: (string | undefined)[] = [];
+  const mcp = { name: "demo", url: "https://example.test/mcp", bearerToken: randomUUID(), headers: { "X-Test": randomUUID() } };
+  const f = await setup(t, false, Effect.fnUntraced(function*(ctx: RunContext, emit: Emit) {
+    turns.push(ctx);
+    keys.push(ctx.apiKey);
+    assert.deepEqual(ctx.config.mcpServers, [mcp]);
+    assert(ctx.config.prompt.includes("https://example.test/?page=1"));
+    assert(ctx.secrets?.includes(ctx.apiKey!) && ctx.secrets.includes(mcp.bearerToken) && ctx.secrets.includes(mcp.headers["X-Test"]));
+    ctx.trace?.({ text: ctx.config.prompt });
+    return yield* execute(ctx, emit);
+  }));
+  const first = f.options.platform!.codexApiKey!;
+  const path = await f.start({ ...spec, prompt: "https://example.test/?page=1 echo " + first,
+    mcpServers: [mcp], budget: { ...spec.budget, maxUsd: 2 } });
+  const check = async (index: number) => {
+    const events = await f.events(path);
+    const last = events.at(-1);
+    assert(last?.type === "run.completed" && last.outcome === "completed");
+    const trace = gunzipSync(await (await f.call(path + "/trace")).arrayBuffer()).toString();
+    assert(!JSON.stringify(events).includes(first));
+    assert(!trace.includes(first));
+    const ctx = turns[index]!;
+    assert.equal(ctx.apiKey, "");
+    assert.deepEqual(ctx.secrets, []);
+    assert.deepEqual(ctx.config.mcpServers, []);
+    assert.equal(ctx.config.prompt, "");
+  };
+  await check(0);
+  const next = randomUUID();
+  f.options.platform!.codexApiKey = next;
+  assert.equal((await f.call(path + "/messages", f.alpha, { text: "again" })).status, 202);
+  await check(1);
+  assert.deepEqual(keys, [first, next]);
+});
+
+test("idle limit evicts the least recently completed session and expiry closes hosted sessions", async t => {
+  const f = await setup(t, false, Effect.fnUntraced(function*(ctx: RunContext, emit: Emit) {
+    if (ctx.config.harness === "anthropic-managed") yield* ctx.onSession!(ctx.config.runId, "vault");
+    return yield* execute(ctx, emit);
+  }));
+  const closed: string[] = [];
+  f.managedAdapter.closeSession = id => Effect.sync(() => { closed.push(id); });
+  const layer = ControlPlane.layer(f.options).pipe(Layer.provideMerge(Layer.mergeAll(NodeWebhooks,
+    Layer.succeed(ControlPlaneStore, f.store), Layer.succeed(TraceBlobStore, f.blobs))));
+  await Effect.runPromise(Effect.gen(function*() {
+    const plane = yield* ControlPlane;
+    const project = (yield* f.store.projects({ slug: "alpha" }))[0]!;
+    const start = Effect.fnUntraced(function*(input = spec) {
+      const id = yield* plane.start(project, f.alpha, input);
+      yield* plane.idle;
+      return id;
+    });
+    const resume = (id: string) => plane.message(project, f.alpha, id, "again");
+    const oldest = yield* start(managed);
+    const second = yield* start(managed);
+    for (let i = 0; i < 62; i++) yield* start();
+    yield* TestClock.adjust("1 hour");
+    yield* resume(oldest);
+    yield* plane.idle;
+    yield* start();
+    assert.deepEqual(closed, [second]);
+    assert(yield* Effect.isFailure(resume(second)));
+    yield* TestClock.adjust("23 hours");
+    assert.deepEqual(closed, [second]);
+    yield* TestClock.adjust("1 hour");
+    assert.deepEqual(closed, [second, oldest]);
+    assert(yield* Effect.isFailure(resume(oldest)));
+    assert.deepEqual(yield* f.store.handles(), []);
+  }).pipe(Effect.provide(layer), Effect.provide(TestClock.layer())));
 });
 
 test("multi-turn reuses context, aggregates time, trace and exact cost, stops at equality", async t => {

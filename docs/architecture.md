@@ -207,8 +207,10 @@ in the run totals. Use cumulative `usage` events for budget tracking.
    A timeout gives status `failed` and outcome `timeout`. A budget stop gives
    status `budget_exceeded` and outcome `budget.exceeded`. A trace write
    failure fails the turn.
-4. **Continue.** After a successful turn the coordinator retains prompts,
-   MCP credentials and follow-up context in memory for up to 14 days.
+4. **Continue.** The coordinator keeps the 64 most recently completed sessions
+   in memory for up to 24 hours after each turn. It encrypts the prompt and
+   MCP configuration, drops turn credentials and resolves current provider
+   keys on follow-up. Eviction ends follow-up access and closes hosted sessions.
    Codex, agy and SDK receive prior prompts and masked final responses in a fresh
    working directory. Managed turns reuse the hosted session. Each turn gets
    a fresh timeout. The USD ceiling and event sequence span all turns.
@@ -345,7 +347,7 @@ and MCP origins outside the process.
 
 ## Standalone Node runner
 
-For Antigravity CLI, install `agy` 1.5.30 on PATH and export `GEMINI_API_KEY`.
+For Antigravity CLI, install `agy` 1.5.32 on PATH and export `GEMINI_API_KEY`.
 The adapter sets [`modelProvider` to `gemini`](https://antigravity.google/docs/install)
 in a fresh home. The standalone runner can also copy just the local
 `~/.gemini/antigravity-cli/antigravity-oauth-token` when no key is set.
@@ -355,7 +357,8 @@ For an existing PostgreSQL database, apply migration 0006 to allow `agy`
 runs. Gemini keys share the existing encrypted provider envelope.
 
 For live Codex use, install Codex CLI 0.177.3 and configure its credentials. When no API key is set, the standalone runner
-links the existing Codex login into a temporary home. By default it runs one ephemeral turn
+copies the existing Codex login to a private `0600` file in a temporary home.
+Changes to the copy are discarded on exit. By default it runs one ephemeral turn
 in an empty directory with a read-only sandbox, shell, plugins, apps and subagents disabled.
 
 ```sh

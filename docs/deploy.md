@@ -69,7 +69,8 @@ node -e 'const {ADMIN_TOKEN,RUNNER_SECRET,ENCRYPTION_KEY}=require("node:util").p
 Pull requests run typecheck, tests and a Wrangler dry run on Node 22 and 24.
 To check the Worker and all three images locally with Docker running, use
 `npx wrangler deploy --dry-run --outdir dist`. Only pushes to `main` can
-run migrations and deploy. Deployment depends on successful migrations.
+run migrations and deploy. Both jobs use the `production` environment.
+Deployment depends on successful migrations.
 
 Use a Cloudflare deploy token scoped to the target account with Worker and Container publishing access.
 Set repository Actions secrets and variables. Omit the public URL variable to skip the CI health check.

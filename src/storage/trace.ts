@@ -1,4 +1,4 @@
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { traceFrameBytes } from "../contracts/stream.ts";
 import { redact } from "../runner/redact.ts";
 
@@ -42,4 +42,29 @@ export class TraceBuffer {
   }
 
   gzip() { return gzipSync(this.data.subarray(0, this.length)); }
+}
+
+// Allow one full new turn after a capped object, including gzip overhead.
+const storedBytes = 2 * turnBytes;
+const inputBytes = storedBytes + turnBytes;
+export const maxStoredBytes = storedBytes + 64 * 1024;
+
+export function cleanTrace(data: Uint8Array, secrets: readonly string[]) {
+  if (data.byteLength > maxStoredBytes + turnBytes) return gzipSync(truncated);
+  let raw: Buffer;
+  try {
+    raw = gunzipSync(data, { maxOutputLength: inputBytes });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE") return gzipSync(truncated);
+    throw error;
+  }
+  const clean = new TraceBuffer(storedBytes);
+  for (let start = 0; start < raw.length && !clean.full;) {
+    const newline = raw.indexOf(10, start);
+    const end = newline < 0 ? raw.length : newline;
+    if (end - start + 1 > traceFrameBytes) clean.truncate();
+    else if (end > start) clean.append(JSON.parse(raw.toString("utf8", start, end)), secrets);
+    start = end + 1;
+  }
+  return clean.gzip();
 }

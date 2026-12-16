@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { PGlite } from "@electric-sql/pglite";
 import { Context, Effect, Layer } from "effect";
@@ -13,6 +15,7 @@ import { hash } from "../src/server/config.ts";
 import { ControlPlaneStore, TraceBlobStore, type Run } from "../src/storage/index.ts";
 import { encryptionKey, randomSecret } from "../src/storage/crypto.ts";
 import { PgStoreLayer, type Transaction } from "../src/storage/pg-store.ts";
+import { DiskBlobStoreLayer } from "../src/storage/disk-store.ts";
 import { R2BlobStore, R2BlobStoreLayer, type Bucket } from "../src/storage/r2-store.ts";
 
 export async function database() {
@@ -108,7 +111,7 @@ test("Postgres directory, atomic cursor, usage, eval, cleanup and RLS under a no
   await assert.rejects(db.query("UPDATE agent_runs SET project_id='id-a'"), /row-level security/);
 });
 
-test("R2 verifies and masks gzip members, handles misses, deletion and rejected writes", async () => {
+test("R2 and disk verify, mask and bound merged gzip members", async t => {
   const files = new Map<string, Uint8Array>();
   let cancelled = 0, reads = 0;
   const bucket: Bucket = {
@@ -121,35 +124,42 @@ test("R2 verifies and masks gzip members, handles misses, deletion and rejected 
     async delete(k) { files.delete(k); },
   };
   const key = "a/run/raw.ndjson.gz";
+  const dir = await mkdtemp(join(tmpdir(), "disk-traces-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const layer of [R2BlobStoreLayer(bucket), DiskBlobStoreLayer(dir)]) {
+    await Effect.runPromise(Effect.gen(function*() {
+      const store = yield* TraceBlobStore;
+      assert.equal(yield* store.get(key), undefined);
+      const part = gzipSync(JSON.stringify({ value: "private", secret: "hidden", text: "Bearer raw" }) + "\n");
+      yield* store.put(key, Buffer.concat([part, part]), ["private"]);
+      const data = gunzipSync((yield* store.get(key))!).toString();
+      assert.doesNotMatch(data, /private|hidden|raw/);
+      assert.equal(data.trim().split("\n").length, 2);
+      for (const large of [Buffer.alloc(7 * 1024 * 1024), gzipSync(Buffer.alloc(7 * 1024 * 1024))]) {
+        yield* store.put(key, large);
+        assert.deepEqual(JSON.parse(gunzipSync((yield* store.get(key))!).toString()), { truncated: true });
+      }
+      const line = JSON.stringify({ text: "å".repeat(120000) }) + "\n";
+      yield* store.put(key, Buffer.concat([gzipSync(line.repeat(15)), gzipSync(line.repeat(6))]));
+      const merged = gunzipSync((yield* store.get(key))!);
+      assert(merged.length <= 4 * 1024 * 1024);
+      assert(merged.toString().endsWith('{"truncated":true}\n'));
+      const marker = '{"truncated":true}\n';
+      yield* store.put(key, gzipSync(marker + '{"truncated":true,"text":"a"}\n'), ["a"]);
+      const masked = gunzipSync((yield* store.get(key))!).toString();
+      assert(masked.startsWith(marker));
+      assert(!masked.includes('"a"'));
+      assert(yield* Effect.isFailure(store.put(key, gzipSync("bad"))));
+      assert(yield* Effect.isFailure(store.get("../bad")));
+    }).pipe(Effect.provide(layer)));
+  }
   await Effect.runPromise(Effect.gen(function*() {
     const store = yield* TraceBlobStore;
-    assert.equal(yield* store.get(key), undefined);
-    const part = gzipSync(JSON.stringify({ value: "private", secret: "hidden", text: "Bearer raw" }) + "\n");
-    yield* store.put(key, Buffer.concat([part, part]), ["private"]);
-    const data = gunzipSync((yield* store.get(key))!).toString();
-    assert.doesNotMatch(data, /private|hidden|raw/);
-    assert.equal(data.trim().split("\n").length, 2);
-    for (const large of [Buffer.alloc(7 * 1024 * 1024), gzipSync(Buffer.alloc(7 * 1024 * 1024))]) {
-      yield* store.put(key, large);
-      assert.deepEqual(JSON.parse(gunzipSync((yield* store.get(key))!).toString()), { truncated: true });
-    }
-    const line = JSON.stringify({ text: "å".repeat(120000) }) + "\n";
-    yield* store.put(key, Buffer.concat([gzipSync(line.repeat(15)), gzipSync(line.repeat(6))]));
-    const merged = gunzipSync((yield* store.get(key))!);
-    assert(merged.length <= 4 * 1024 * 1024);
-    assert(merged.toString().endsWith('{"truncated":true}\n'));
-    const marker = '{"truncated":true}\n';
-    yield* store.put(key, gzipSync(marker + '{"truncated":true,"text":"a"}\n'), ["a"]);
-    const masked = gunzipSync((yield* store.get(key))!).toString();
-    assert(masked.startsWith(marker));
-    assert(!masked.includes('"a"'));
     const before = reads;
     files.set(key, Buffer.alloc(6 * 1024 * 1024));
     assert.deepEqual(JSON.parse(gunzipSync((yield* store.get(key))!).toString()), { truncated: true });
     assert.equal(cancelled, 1);
     assert.equal(reads, before);
-    assert(yield* Effect.isFailure(store.put(key, gzipSync("bad"))));
-    assert(yield* Effect.isFailure(store.get("../bad")));
     assert(store instanceof R2BlobStore);
     yield* store.delete(key);
     assert.equal(files.size, 0);
@@ -186,7 +196,12 @@ test("Fetch → SDK → PG/R2 handles auth rotation, multi-turn totals, Last-Eve
     headers: { authorization: "Bearer " + key, "content-type": "application/json", "last-event-id": String(after) },
     body: JSON.stringify(body),
   }));
-  assert.equal((await call("/ui", "a")).status, 401);
+  const challenge = await call("/ui", "a");
+  assert.equal(challenge.status, 401);
+  assert.equal(challenge.headers.get("www-authenticate"), 'Basic realm="Inspector"');
+  assert.equal(challenge.headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains");
+  const http = await app.fetch(new Request("http://test/ui", { headers: { "x-forwarded-proto": "https" } }));
+  assert.equal(http.headers.has("strict-transport-security"), false);
   assert.equal(await (await call("/ui", "inspector")).text(), "index.html");
   assert.equal((await call("/v1/runs", "a")).status, 200);
   await db.exec("SET SESSION AUTHORIZATION postgres; UPDATE projects SET api_key_hash=sha256('rotated'::bytea) WHERE slug='a'; SET SESSION AUTHORIZATION backend");

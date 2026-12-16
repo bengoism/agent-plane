@@ -155,7 +155,8 @@ export async function createFetchHandler(options: Options,
     headers.set("referrer-policy", "no-referrer");
     headers.set("cross-origin-resource-policy", "same-origin");
     headers.set("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
-    const { pathname, searchParams } = new URL(req.url);
+    const { protocol, pathname, searchParams } = new URL(req.url);
+    if (protocol === "https:") headers.set("strict-transport-security", "max-age=31536000; includeSubDomains");
     const get = req.method === "GET";
     const post = req.method === "POST";
     if (get && pathname === "/healthz") return json(200, { ok: true });
