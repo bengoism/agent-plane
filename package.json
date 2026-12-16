@@ -14,6 +14,7 @@
     "start": "node src/server/self-host.ts",
     "db:migrate": "node scripts/migrate.ts",
     "db:status": "node scripts/migrate.ts --status",
+    "db:rekey": "node scripts/rekey.ts",
     "db:bootstrap": "node scripts/bootstrap.ts"
   },
   "devDependencies": {

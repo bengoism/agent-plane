@@ -24,6 +24,9 @@ test("self-host requires admin, runtime login, encryption and private runner con
   assert.equal(options.localInspector, false);
   assert.equal(options.adminToken, env.ADMIN_TOKEN);
   assert.deepEqual([port, host, dir], [8787, "0.0.0.0", "/data/traces"]);
+  const ring = `k2:${randomSecret().toString("base64")},k1:${env.ENCRYPTION_KEY}`;
+  assert.equal((await read({ ENCRYPTION_KEY: ring })).options.encryptionKey.primary, "k2");
+  await assert.rejects(read({ ENCRYPTION_KEY: ring + "," }), { message: "Invalid or missing ENCRYPTION_KEY" });
   const gemini = crypto.randomUUID();
   const custom = await read({ GEMINI_API_KEY: gemini, RUNNER_ENVIRONMENTS: env.RUNNER_ENVIRONMENTS + ",data-py=http://python:8080",
     PUBLIC_ORIGIN: "https://plane.example.org" });
