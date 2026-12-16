@@ -17,6 +17,11 @@ export function mask(text: string, secrets: readonly string[]) {
       ranges.push([match.index, match.index + match[0].length]);
     }
   }
+  return maskKnownSecrets(text, secrets, ranges);
+}
+
+// For replayable prompts, match only known values and preserve ordinary URLs and data.
+export function maskKnownSecrets(text: string, secrets: readonly string[], ranges: [number, number][] = []) {
   for (const secret of new Set(secrets)) {
     if (!secret) continue;
     for (let i = text.indexOf(secret); i !== -1; i = text.indexOf(secret, i + 1)) {

@@ -1,7 +1,7 @@
-import { symlink, writeFile } from "node:fs/promises";
+import { constants, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { Deferred, Effect, Exit, Layer, Scope } from "effect";
+import { Deferred, Effect, Exit, Layer, Schema as S, Scope } from "effect";
 import { BudgetExceededError, HarnessError, ValidationError } from "../errors.ts";
 import { decode, RunContract, type EventBody, type Outcome, type Tokens, type Usage } from "../contracts/index.ts";
 import { codexParser } from "./codex-jsonl.ts";
@@ -12,9 +12,17 @@ import { turnDirectories } from "./workspace.ts";
 import { execute } from "./process.ts";
 import { mask, redact } from "./redact.ts";
 
-const io = <A>(task: () => Promise<A>) => Effect.uninterruptible(
+const io = <A>(task: (signal: AbortSignal) => Promise<A>) => Effect.uninterruptible(
   Effect.tryPromise({ try: task, catch: () => new HarnessError() }),
 );
+
+const credential = S.optionalKey(S.NullOr(S.String));
+const login = S.decodeUnknownSync(S.fromJsonString(S.Struct({
+  OPENAI_API_KEY: credential,
+  tokens: S.optionalKey(S.NullOr(S.Struct({
+    access_token: credential, refresh_token: credential, id_token: credential, account_id: credential,
+  }))),
+})));
 
 type ShellSandbox = "workspace-write" | "danger-full-access";
 
@@ -89,8 +97,15 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       const directories = yield* turnDirectories(allowShell);
       const { home } = directories;
       // Reuse only the CLI login. No user config, project files or inherited MCP env.
-      const login = resolve(process.env.CODEX_HOME ?? join(homedir(), ".codex"), "auth.json");
-      if (!ctx.apiKey && !process.env.CODEX_API_KEY) yield* io(() => symlink(login, join(home, "auth.json")));
+      if (!ctx.apiKey && !process.env.CODEX_API_KEY) yield* io(async signal => {
+        const path = resolve(process.env.CODEX_HOME ?? join(homedir(), ".codex"), "auth.json");
+        const data = await readFile(path, {
+          encoding: "utf8", flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK, signal,
+        });
+        const { OPENAI_API_KEY, tokens } = login(data);
+        for (const value of [OPENAI_API_KEY, ...Object.values(tokens ?? {})]) if (value) secrets.push(value);
+        await writeFile(join(home, "auth.json"), data, { flag: "wx", mode: 0o600, signal });
+      });
       const meter = yield* startMeter(delta => {
         measured = addUsage(model, measured, delta);
         update(turn && turn.inputTokens <= 272_000 ? reconcileCodexUsage(model, measured, turn) : measured);
@@ -119,7 +134,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
         secrets.push(proxy.url);
         settings.push('mcp_servers.' + server.name + '={url="' + proxy.url + '",required=true}');
       }
-      yield* io(() => writeFile(join(home, "config.toml"), settings.join("\n"), { flag: "wx", mode: 0o600 }));
+      yield* io(signal => writeFile(join(home, "config.toml"), settings.join("\n"), { flag: "wx", mode: 0o600, signal }));
       const env = { ...directories.env, CODEX_API_KEY: ctx.apiKey ?? process.env.CODEX_API_KEY,
         CODEX_HOME: home, OTEL_BLRP_SCHEDULE_DELAY: "50" };
       yield* execute(executable, [...args, "-"], { ...directories, env }, prompt, Scope.close(proxies, Exit.void), line => {

@@ -1,0 +1,14 @@
+playwright==1.66.0
+python-pptx
+python-docx
+pillow
+pypdf
+matplotlib
+numpy
+pandas
+openpyxl
+cairosvg
+fonttools
+opencv-python-headless==5.1.0.95
+vl-convert-python==1.9.0.post1
+altair==6.4.0

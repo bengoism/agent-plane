@@ -50,7 +50,7 @@ test("disk traces replace private files and reject traversal and symlinks", asyn
   const dir = await mkdtemp(join(tmpdir(), "traces-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const key = "alpha/run-1/raw.ndjson.gz";
-  const data = gzipSync("one\n");
+  const data = gzipSync('"one"\n');
   const layer = DiskBlobStoreLayer(dir);
   const get = (path: string) => Effect.runPromise(TraceBlobStore.use(store => store.get(path)).pipe(Effect.provide(layer)));
   const put = (path: string, value = data) => Effect.runPromise(
@@ -58,8 +58,8 @@ test("disk traces replace private files and reject traversal and symlinks", asyn
   assert.equal(await get(key), undefined);
   await put(key);
   assert.deepEqual(await get(key), data);
-  await put(key, gzipSync("two\n"));
-  assert.deepEqual(await get(key), gzipSync("two\n"));
+  await put(key, gzipSync('"two"\n'));
+  assert.deepEqual(await get(key), gzipSync('"two"\n'));
   assert.equal((await stat(join(dir, key))).mode & 0o777, 0o600);
   await symlink(join(dir, "alpha"), join(dir, "alias"));
   await symlink(join(dir, "alpha/run-1"), join(dir, "alpha/link"));

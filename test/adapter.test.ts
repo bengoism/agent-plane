@@ -1,9 +1,9 @@
 import { Deferred, Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
-import { test, type TestContext } from "node:test";
+import { afterEach, beforeEach, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -25,6 +25,22 @@ const message = text => console.log(JSON.stringify({type:"item.completed",item:{
 const prompt = readFileSync(0,"utf8");
 `;
 
+const { CODEX_HOME, CODEX_API_KEY } = process.env;
+let loginDir: string;
+beforeEach(async () => {
+  loginDir = await mkdtemp(join(tmpdir(), "fake-login-"));
+  process.env.CODEX_HOME = loginDir;
+  delete process.env.CODEX_API_KEY;
+  await writeFile(join(loginDir, "auth.json"), JSON.stringify({ OPENAI_API_KEY: randomUUID(), tokens: null }));
+});
+afterEach(async () => {
+  for (const [key, value] of Object.entries({ CODEX_HOME, CODEX_API_KEY })) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  await rm(loginDir, { recursive: true, force: true });
+});
+
 async function fixture(t: TestContext, source: string) {
   const dir = await mkdtemp(join(tmpdir(), "fake-cli-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -45,6 +61,38 @@ async function fixture(t: TestContext, source: string) {
     }));
   return { run, events, controller, config, exe };
 }
+
+test("Codex isolates login writes and masks OAuth and API credentials in events and traces", async t => {
+  const path = join(loginDir, "auth.json");
+  const tokens = { access_token: randomUUID(), refresh_token: randomUUID(), id_token: randomUUID(), account_id: randomUUID() };
+  const auth = { OPENAI_API_KEY: randomUUID(), tokens, auth_mode: "chatgpt" };
+  await writeFile(path, JSON.stringify(auth));
+  const { exe, events, config } = await fixture(t, `
+    import { lstatSync, writeFileSync } from "node:fs";
+    const stat = lstatSync("auth.json");
+    if (stat.isSymbolicLink() || (stat.mode & 0o777) !== 0o600) process.exit(1);
+    const auth = JSON.parse(readFileSync("auth.json", "utf8"));
+    message([auth.OPENAI_API_KEY, ...Object.values(auth.tokens)].join(" "));
+    writeFileSync("auth.json", "{}");
+    ${complete}`);
+  const traces: unknown[] = [];
+  const result = await Effect.runPromise(new CodexHarnessAdapter(exe).run({
+    config, trace: value => traces.push(value),
+  }, e => events.push(e)));
+  assert.equal(result.outcome, "completed");
+  assert.equal(await readFile(path, "utf8"), JSON.stringify(auth));
+  for (const output of [events, traces]) {
+    assert.match(JSON.stringify(output), /\[redacted\]( \[redacted\]){4}/);
+  }
+});
+
+test("Codex rejects a symlinked host login", async t => {
+  const path = join(loginDir, "auth.json");
+  await rename(path, path + ".real");
+  await symlink(path + ".real", path);
+  const { run } = await fixture(t, complete);
+  assert.equal((await run()).outcome, "failed");
+});
 
 test("no parent secrets in child env/argv/home, unique proxy per server and cleanup", async t => {
   const { config, events, run } = await fixture(t, `

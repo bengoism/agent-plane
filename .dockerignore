@@ -6,3 +6,4 @@
 !src/errors.ts
 !src/server/dispatcher.ts
 !src/server/webhooks.ts
+!containers/runner-browser-office/requirements.lock
