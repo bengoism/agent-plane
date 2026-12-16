@@ -16,13 +16,14 @@ const spec = {
 test("CLI consumes stdin and creates a private, exclusive NDJSON file plus a JSON summary", async t => {
   const cwd = await mkdtemp(join(tmpdir(), "runner-cli-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(join(cwd, "auth.json"), JSON.stringify({ OPENAI_API_KEY: crypto.randomUUID() }), { mode: 0o600 });
   await writeFile(join(cwd, "codex"), `#!/bin/sh
 cat >/dev/null
 echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":1,"output_tokens":5}}'
 `, { mode: 0o700 });
   const cli = fileURLToPath(new URL("../src/runner/cli.ts", import.meta.url));
   const run = () => spawnSync(process.execPath, [cli], {
-    cwd, env: { PATH: cwd + ":/usr/bin:/bin" }, encoding: "utf8", input: JSON.stringify(spec),
+    cwd, env: { PATH: cwd + ":/usr/bin:/bin", CODEX_HOME: cwd }, encoding: "utf8", input: JSON.stringify(spec),
   });
   const result = run();
   assert.equal(result.status, 0, result.stderr);
