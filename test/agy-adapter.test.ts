@@ -75,7 +75,8 @@ test("agy isolates the turn, denies shell, closes stdin and injects MCP credenti
     assert.equal(process.cwd(),home);
     assert.equal(settings.modelProvider, "gemini");
     assert(settings.permissions.deny.includes("command(*)") && settings.permissions.deny.includes("read_file(*)"));
-    assert.deepEqual(readdirSync(dir),["settings.json"]);
+    assert.deepEqual(readdirSync(dir).sort(),["mcp","settings.json"]);
+    assert.equal(statSync(dir + "/mcp").mode & 0o777, 0o500);
     assert.equal(process.env.AGY_CLI_DISABLE_AUTO_UPDATE,"true");
     assert.equal(message.content, "hello");
     assert.equal(process.argv.slice(2).join(" "), "--output-format stream-json --dangerously-skip-permissions --disable-slash-commands --model gemini-4-hydrogen-low --input-format stream-json");

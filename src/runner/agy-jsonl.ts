@@ -10,6 +10,7 @@ const counters = S.Struct({
   input_tokens: count, cache_read_tokens: count, output_tokens: count,
   thinking_tokens: count, total_tokens: S.optionalKey(count),
 });
+const isMcpCall = S.is(S.Struct({ ServerName: S.String, ToolName: S.String, Arguments: S.Unknown }));
 const step = S.Struct({
   conversation_id: S.String, step_index: count, state: S.String, step_type: S.String,
   duration_seconds: S.optionalKey(S.Finite.check(S.isGreaterThanOrEqualTo(0))),
@@ -178,12 +179,14 @@ export function agyParser(model: string, emit: (body: EventBody) => void, secret
       }
     } else if (s.step_type === "tool") {
       const info = s.tool_info, name = s.tool_name ?? info?.name ?? "tool";
-      const server = servers.find(key => name.startsWith("mcp_" + key + "_"));
-      const tool = server ? name.slice(server.length + 5) : name;
+      const lazy = name === "call_mcp_tool" && isMcpCall(info?.parameters) && servers.includes(info.parameters.ServerName)
+        ? info.parameters : undefined;
+      const server = lazy?.ServerName ?? servers.find(key => name.startsWith("mcp_" + key + "_"));
+      const tool = lazy?.ToolName ?? (server ? name.slice(server.length + 5) : name);
       const call = { ...scope, callId: id, tool: clean(tool, 200), server: server && clean(server) };
       if (!started.has(id)) {
         started.add(id);
-        emit({ type: "tool.started", ...call, payload: preview(info?.parameters) });
+        emit({ type: "tool.started", ...call, payload: preview(lazy ? lazy.Arguments : info?.parameters) });
       }
       if (terminal) emit({ type: "tool.completed", ...call, ok, durationMs, payload: preview(info?.error ?? info?.output) });
     }

@@ -33,7 +33,10 @@ Agent and the configured MCP tools.
 Antigravity CLI uses [permissions.deny](https://antigravity.google/docs/permissions)
 in the temporary settings file. With shell off, `command(*)`, `read_file(*)`,
 `write_file(*)`, `read_url(*)` and `execute_url(*)` block terminal, file and URL
-actions even in noninteractive mode. The MCP proxy remains available.
+actions even in noninteractive mode. To keep MCP tools usable without file
+reads, the runner makes the schema cache read-only. This triggers agy's
+[eager loading fallback](https://antigravity.google/docs/mcp) and includes
+tool schemas in model input, which can increase token costs.
 Restricted Cloudflare runners allow Gemini requests to
 `https://generativelanguage.googleapis.com`.
 

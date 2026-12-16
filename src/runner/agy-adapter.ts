@@ -102,6 +102,9 @@ export class AgyHarnessAdapter implements HarnessAdapter {
             },
           }), options);
           if (mcpServers.length) {
+            // With read_file denied the model cannot inspect lazy schemas.
+            // A read-only schema cache selects agy's documented eager fallback.
+            if (!allowShell) await mkdir(join(cli, "mcp"), { mode: 0o500 });
             await mkdir(config, { recursive: true, mode: 0o700 });
             await writeFile(join(config, "mcp_config.json"), JSON.stringify({ mcpServers: servers }), options);
           }

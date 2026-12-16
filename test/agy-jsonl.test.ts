@@ -118,3 +118,12 @@ test("reported child usage arrives before the invocation summary and is charged 
   result({});
   assert.equal(events.filter(e => e.type === "usage").length, 1);
 });
+
+test("lazy MCP calls retain their server and tool identity without exposing arguments", () => {
+  const { step, events, secret } = stream();
+  const parameters = { ServerName: "demo", ToolName: "ping", Arguments: { value: secret } };
+  step(1, { step_type: "tool", tool_name: "call_mcp_tool", tool_info: { parameters, output: "pong" } });
+  assert.deepEqual(events.slice(1).map(e => "payload" in e && [e.server, e.tool, e.payload]), [
+    ["demo", "ping", '{"value":"[redacted]"}'], ["demo", "ping", '"pong"'],
+  ]);
+});
