@@ -1,6 +1,6 @@
 # agent-plane
 
-Run Codex, Antigravity CLI, Claude Agent SDK and Anthropic Managed Agents behind one HTTP API.
+Run Codex, Antigravity CLI, Claude Agent SDK and hosted agents from Anthropic and Google behind one HTTP API.
 Send the same task to two harnesses, then compare their answers, tool calls,
 latency and cost in the built-in Run Inspector.
 
@@ -134,7 +134,7 @@ Client or Inspector
         +-- snapshots and events  -> SQLite or PostgreSQL
         +-- compressed traces     -> local files or R2
         +-- Codex / agy / Claude SDK -> Node or private HTTP runner :8080
-        +-- Managed Agents        -> Anthropic API
+        +-- Hosted agents         -> Anthropic API or Gemini Interactions API
 ```
 
 | Layer | Options |
@@ -143,7 +143,7 @@ Client or Inspector
 | Database | Standard PostgreSQL with native RLS (Neon, Supabase, RDS, self-hosted) or local SQLite |
 | Traces | Local disk volume or Cloudflare R2. Implement the `Bucket` interface for S3 or MinIO. |
 | Sandboxes | Private Docker runners (Compose for trusted hosts and workloads), Cloudflare Containers (microVMs) or custom Firecracker, Fly or Kata runners over the shared HTTP protocol on `:8080` |
-| Harnesses | Codex CLI, Antigravity CLI, Claude Agent SDK and optional Anthropic Managed Agents behind one `Harness` contract |
+| Harnesses | Codex CLI, Antigravity CLI, Claude Agent SDK and optional hosted agents from Anthropic and Google behind one `Harness` contract |
 
 See [how to wire your own storage and runner adapters](docs/architecture.md#self-hosting-outside-cloudflare).
 

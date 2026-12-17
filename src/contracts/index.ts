@@ -18,6 +18,7 @@ const budget = S.Struct({
 
 export const serverSpec = S.Struct({
   name: label,
+  transport: S.optionalKey(S.Literals(["streamable-http", "sse"])),
   url: S.Trim.check(S.makeFilter(value => {
     const url = URL.parse(value);
     return !!url && !url.username && !url.password && !url.hash &&
@@ -30,7 +31,7 @@ export const serverSpec = S.Struct({
 
 export const RunContract = S.Struct({
   runId: label,
-  harness: S.Literals(["codex", "claude-sdk", "anthropic-managed", "agy"]),
+  harness: S.Literals(["codex", "claude-sdk", "anthropic-managed", "google-managed", "agy"]),
   model: S.NonEmptyString,
   containerProfile: environmentSlug,
   allowShell: S.optionalKey(S.Boolean),
@@ -41,7 +42,10 @@ export const RunContract = S.Struct({
 
 export type RunConfig = typeof RunContract.Type;
 export type HarnessKind = RunConfig["harness"];
-export type RunnerKind = Exclude<HarnessKind, "anthropic-managed">;
+export type HostedKind = "anthropic-managed" | "google-managed";
+export const isHostedHarness = (kind: HarnessKind): kind is HostedKind =>
+  kind === "anthropic-managed" || kind === "google-managed";
+export type RunnerKind = Exclude<HarnessKind, HostedKind>;
 export type ContainerProfile = RunConfig["containerProfile"];
 export type BudgetConfig = RunConfig["budget"];
 export type McpServerSpec = RunConfig["mcpServers"][number];

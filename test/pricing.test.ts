@@ -61,3 +61,10 @@ test("SSE completion markers leave the matching usage record available for budge
   read(batch(100));
   assert.equal(usage.inputTokens, 100);
 });
+
+test("managed Gemini 4 rates include reads in input and bill thoughts as output", () => {
+  for (const [model, rate] of [["hydrogen", 1500], ["neon", 3000], ["carbon", 4000]] as const) {
+    const tokens = { inputTokens: 10194, cachedInputTokens: 2932, cacheWriteInputTokens: 0, outputTokens: 48 + 80 };
+    assert.equal(priceUsdNanos("gemini-4-" + model, tokens), rate * (7262 + 5 * 128) + 2932 * rate / 20);
+  }
+});

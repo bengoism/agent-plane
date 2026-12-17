@@ -159,9 +159,9 @@ export class LocalStore implements ControlPlaneStore {
 
   get(id: string, project?: string) {
     return sql((): Run | undefined => {
-      const row = this.db.prepare("SELECT snapshot FROM runs WHERE id=? AND (? IS NULL OR project=?)")
+      const row = this.db.prepare("SELECT snapshot, json_extract(handle, '$.google.environmentId') AS env FROM runs LEFT JOIN cleanup USING(id) WHERE id=? AND (? IS NULL OR project=?)")
         .get(id, project ?? null, project ?? null);
-      return row && JSON.parse(String(row.snapshot));
+      return row && { ...JSON.parse(String(row.snapshot)), ...(row.env ? { externalEnvironmentId: row.env } : {}) };
     });
   }
 

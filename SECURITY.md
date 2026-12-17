@@ -22,8 +22,8 @@ data. Remove tokens, request bodies, traces and identifying details.
   v2 appends `:kid` to that binding. Back up the keys separately.
 - **Runners.** For Codex, Antigravity CLI and Claude SDK, the [loopback proxy](src/runner/mcp-proxy.ts)
   injects MCP tokens and extra headers in memory. Treat the private URLs as
-  credentials. Provider API keys enter the child environment. Managed Agents
-  use a hosted vault for MCP tokens. Trust only approved upstreams and isolate
+  credentials. Provider API keys enter the child environment. Hosted agents
+  use an Anthropic vault or temporary Google credentials for MCP tokens. Trust only approved upstreams and isolate
   mutually untrusted jobs with separate OS identities or containers.
 - **Outbound traffic.** Administrators allowlist exact HTTPS MCP URLs.
   Webhook SSRF checks reject non-public DNS results and pin the destination
@@ -37,6 +37,42 @@ data. Remove tokens, request bodies, traces and identifying details.
 
 Keep secrets out of names, prompts, URLs, metadata and logs. See the
 [deployment checklist](docs/deploy.md) for role separation and secret setup.
+
+## Google managed agents
+
+`google-managed` sends prompts and tool data to Google with `store: true`
+for background execution and multi-turn history. Check your account's
+retention and residency terms before use. The coordinator deletes the
+sandbox, temporary MCP credentials and stored interactions at session close,
+eviction or recovery. Set `GOOGLE_MANAGED_RETAIN_INTERACTIONS=true` only
+when debugging requires stored history. Failed cleanup stays pending for
+retry. If creation fails before Google returns resource IDs, check the
+provider console for orphaned resources. Never delete unidentified resources
+on a shared account.
+
+Keep the managed platform key in a separate Google Cloud project from
+`agy` and other tenants’ BYOK accounts. A shell-enabled CLI can read its
+own key and access resources belonging to its entire Google project.
+Use `GOOGLE_MANAGED_API_KEY` for the coordinator and `GEMINI_API_KEY` for
+the CLI. The service rejects identical platform keys but cannot detect
+distinct keys belonging to the same Google project. Use a separate Google
+project per trust boundary, including for `providerKeys.geminiApiKey` which
+both harnesses can use within that tenant.
+
+The managed platform key stays in the coordinator. Google's stored interactions can
+return inline MCP headers in clear text. The adapter rejects extra headers,
+creates a random [credential](https://aistudio.google.com/docs/agent-credentials)
+for each bearer token and sends only the reference in tools. Clients cannot
+supply Google resource IDs. Keep secrets out of URLs and prompts.
+
+Restricted sandboxes receive an explicit domain allowlist or disabled
+networking. MCP runs outside that sandbox and requires separate project URL
+approval. Search and URL context are omitted in all modes. Shell-disabled
+runs supply a nonempty MCP-only tool list, since an empty list enables
+provider defaults. A deny hook covers automatic file tools and code execution.
+[Hooks](https://aistudio.google.com/docs/agent-hooks) can fail open and be
+modified inside the sandbox. Treat file access as possible and keep sensitive
+files out of the sandbox.
 
 ## Shell execution
 

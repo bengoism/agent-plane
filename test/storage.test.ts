@@ -37,6 +37,7 @@ export async function database() {
   await db.exec("DELETE FROM agent_runs WHERE trace_blob_key='legacy'");
   await db.exec(await readFile("migrations/0005_environment_shell.sql", "utf8"));
   await db.exec(await readFile("migrations/0006_agy_harness.sql", "utf8"));
+  await db.exec(await readFile("migrations/0007_google_managed_harness.sql", "utf8"));
   await db.exec("SET SESSION AUTHORIZATION backend");
   const transact: Transaction = work => Effect.tryPromise({
     try: () => db.transaction(tx => work(async (sql, params) => (await tx.query<Record<string, unknown>>(sql, params)).rows)),
@@ -66,6 +67,13 @@ test("Postgres directory, atomic cursor, usage, eval, cleanup and RLS under a no
     assert.equal((yield* store.list({ evalGroupId: "ab" })).length, 3);
     assert.equal((yield* store.list({ project: "' OR true --" })).length, 0);
     assert.equal(yield* store.get(id, "b"), undefined);
+    const gid = crypto.randomUUID();
+    yield* store.create({ ...run, id: gid, traceBlobKey: gid, harness: "google-managed", model: "gemini-4-hydrogen" });
+    const google = { environmentId: "env", credentialIds: ["cred"], interactionIds: ["first", "second"] };
+    yield* store.saveHandle({ runId: gid, session: "second", google }, "a");
+    assert.equal((yield* store.get(gid, "a"))?.externalEnvironmentId, "env");
+    assert.deepEqual(yield* store.handles("b"), []);
+    yield* store.removeHandle(gid, "a");
     const handle = { runId: id, session: "s", vault: "v" };
     assert(yield* Effect.isFailure(store.saveHandle(handle, "b")));
     yield* store.saveHandle(handle, "a");

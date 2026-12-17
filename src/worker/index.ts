@@ -22,6 +22,8 @@ interface Env extends Bindings, LimitEnv {
   ANTHROPIC_API_KEY?: string;
   CODEX_API_KEY?: string;
   GEMINI_API_KEY?: string;
+  GOOGLE_MANAGED_API_KEY?: string;
+  GOOGLE_MANAGED_RETAIN_INTERACTIONS?: string;
 }
 
 async function initialize(env: Env) {
@@ -31,7 +33,9 @@ async function initialize(env: Env) {
   return createFetchHandler({
     encryptionKey: key, adminToken: env.ADMIN_TOKEN,
     limits: capacity(env),
-    platform: { codexApiKey: env.CODEX_API_KEY, anthropicApiKey: env.ANTHROPIC_API_KEY, geminiApiKey: env.GEMINI_API_KEY },
+    retainGoogleInteractions: env.GOOGLE_MANAGED_RETAIN_INTERACTIONS === "true",
+    platform: { codexApiKey: env.CODEX_API_KEY, anthropicApiKey: env.ANTHROPIC_API_KEY, geminiApiKey: env.GEMINI_API_KEY,
+      googleManagedApiKey: env.GOOGLE_MANAGED_API_KEY },
     adapters: {
       agy: CloudflareContainerHarnessLayer("agy", env),
       codex: CloudflareContainerHarnessLayer("codex", env),

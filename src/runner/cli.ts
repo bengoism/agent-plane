@@ -1,7 +1,7 @@
 import { Effect } from "effect";
 import { runHarness } from "./harness.ts";
 import { closeSync, openSync, readFileSync, writeSync } from "node:fs";
-import { decode, RunContract } from "../contracts/index.ts";
+import { decode, isHostedHarness, RunContract } from "../contracts/index.ts";
 import { registry } from "./registry.ts";
 import { HarnessError } from "../errors.ts";
 
@@ -12,7 +12,7 @@ process.once("SIGTERM", () => controller.abort());
 try {
   const summary = await Effect.runPromise(Effect.gen(function*() {
     const config = yield* decode(RunContract, JSON.parse(readFileSync(0, "utf8")));
-    if (config.harness === "anthropic-managed") return yield* new HarnessError();
+    if (isHostedHarness(config.harness)) return yield* new HarnessError();
     const fd = yield* Effect.acquireRelease(Effect.sync(() => openSync("events.ndjson", "wx", 0o600)),
       fd => Effect.sync(() => closeSync(fd)));
     return yield* runHarness({ config, signal: controller.signal },

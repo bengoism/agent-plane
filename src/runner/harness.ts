@@ -2,9 +2,16 @@ import type { RunnerPolicy } from "../contracts/environments.ts";
 import { Context, Effect, type Layer, type Scope } from "effect";
 import type { HarnessKind, NormalizedRunEvent, RunConfig, RunSummary, Usage } from "../contracts/index.ts";
 import { BudgetExceededError, HarnessError, McpProxyError, RunCancelledError, RunTimeoutError,
-  type StorageError, type ValidationError } from "../errors.ts";
+  type StorageError, type GooglePolicyError, type ValidationError } from "../errors.ts";
 
 export type Emit = (event: NormalizedRunEvent) => void;
+export interface GoogleSession {
+  environmentId?: string;
+  interactionIds: readonly string[];
+  credentialIds: readonly string[];
+  credentialSetupUntil?: number;
+}
+
 export interface RunContext {
   config: RunConfig;
   environment?: RunnerPolicy;
@@ -12,17 +19,17 @@ export interface RunContext {
   signal?: AbortSignal;
   trace?: (record: unknown) => void;
   secrets?: string[];
-  session?: { id: string; vault?: string; usage: Usage };
+  session?: { id: string; vault?: string; google?: GoogleSession; usage: Usage };
   onVault?: (vault: string) => Effect.Effect<void, StorageError>;
-  onSession?: (id: string, vault?: string) => Effect.Effect<void, StorageError>;
+  onSession?: (id: string, vault?: string, google?: GoogleSession) => Effect.Effect<void, StorageError>;
 }
 
 export type RunError = HarnessError | BudgetExceededError | RunCancelledError | RunTimeoutError
-  | ValidationError | McpProxyError | StorageError;
+  | ValidationError | GooglePolicyError | McpProxyError | StorageError;
 
 export interface HarnessAdapter {
   readonly kind: HarnessKind;
-  closeSession?(id: string, vault?: string, interrupt?: boolean): Effect.Effect<void, HarnessError>;
+  closeSession?(id: string, vault?: string, interrupt?: boolean, google?: GoogleSession): Effect.Effect<void, HarnessError>;
   run(ctx: RunContext, emit: Emit): Effect.Effect<RunSummary, RunError, Scope.Scope>;
 }
 

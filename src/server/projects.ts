@@ -1,6 +1,6 @@
 import { Effect, Schema as S } from "effect";
 import { profileSlug as defaultProfile } from "../contracts/environments.ts";
-import { decode } from "../contracts/index.ts";
+import { decode, type HostedKind } from "../contracts/index.ts";
 import { ConflictError, CryptoError, NotFoundError, type StorageError } from "../errors.ts";
 import { ControlPlaneStore, type ProjectRecord } from "../storage/index.ts";
 import { newCredentials, open, seal, type Keyring } from "../storage/crypto.ts";
@@ -78,10 +78,13 @@ const configure = Effect.fnUntraced(function*(key: Keyring, p: ProjectRecord, in
     p.providerKeysEnc = Object.keys(filtered).length ? yield* seal(key, p.id, "provider_keys", JSON.stringify(filtered)) : null;
     p.providers = { codexByok: !!merged.codexApiKey, anthropicByok: !!merged.anthropicApiKey, geminiByok: !!merged.geminiApiKey,
       anthropicManaged: !!(merged.managedAgentId && merged.managedEnvironmentId) };
-    return (["anthropicApiKey", "managedAgentId", "managedEnvironmentId"] as const)
-      .some(k => previous[k] !== (merged[k] ?? undefined));
+    const changed: HostedKind[] = [];
+    if ((["anthropicApiKey", "managedAgentId", "managedEnvironmentId"] as const)
+      .some(k => previous[k] !== (merged[k] ?? undefined))) changed.push("anthropic-managed");
+    if (previous.geminiApiKey !== (merged.geminiApiKey ?? undefined)) changed.push("google-managed");
+    return changed;
   }
-  return false;
+  return [];
 });
 
 export const provision = Effect.fnUntraced(function*(key: Keyring, body: unknown, available?: Options["runnerAvailable"]) {
@@ -104,7 +107,7 @@ export const provision = Effect.fnUntraced(function*(key: Keyring, body: unknown
 });
 
 export const projectRequest = Effect.fnUntraced(function*(options: Options,
-  save: (p: ProjectRecord, managedChanged: boolean) => Effect.Effect<boolean, ConflictError | StorageError>,
+  save: (p: ProjectRecord, managedChanged: HostedKind[]) => Effect.Effect<boolean, ConflictError | StorageError>,
   method: string, path: string, body?: unknown) {
   const { encryptionKey: key, runnerAvailable } = options;
   if (path === "/v1/projects") {
@@ -118,7 +121,7 @@ export const projectRequest = Effect.fnUntraced(function*(options: Options,
   const action = match[2];
   if (!action && method === "GET") return view(p);
   let result;
-  let managedChanged = false;
+  let managedChanged: HostedKind[] = [];
   if (!action && method === "PATCH") {
     const input = yield* decode(patch, body);
     if (input.defaultProfile) yield* requireEnvironment(input.defaultProfile, runnerAvailable);

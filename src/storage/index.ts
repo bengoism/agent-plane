@@ -1,3 +1,4 @@
+import type { GoogleSession } from "../runner/harness.ts";
 import type { Environment, EnvironmentPatch } from "../contracts/environments.ts";
 import { Context, type Effect } from "effect";
 import type { StorageError } from "../errors.ts";
@@ -16,6 +17,7 @@ export interface Run {
   status: Status;
   evalGroupId?: string;
   externalSessionId?: string;
+  externalEnvironmentId?: string;
   usage: Usage;
   maxUsdNanos: number;
   monthBaseNanos?: number;
@@ -37,6 +39,7 @@ export interface CleanupHandle {
   runId: string;
   session: string;
   vault?: string;
+  google?: GoogleSession;
 }
 
 type Stored<A> = Effect.Effect<A, StorageError>;

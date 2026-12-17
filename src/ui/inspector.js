@@ -52,7 +52,8 @@ function details(body, run, model, jump) {
   }
   const session = [["Run ID", run.id], ["Project", run.project], ["Harness", run.harness], ["Model", run.model],
     ["Environment", run.profile]];
-  if (run.externalSessionId) session.push(["Session ID", run.externalSessionId]);
+  if (run.externalSessionId) session.push([run.harness === "google-managed" ? "Interaction ID" : "Session ID", run.externalSessionId]);
+  if (run.externalEnvironmentId) session.push(["Environment ID", run.externalEnvironmentId]);
   if (run.evalGroupId) session.push(["Eval", evalLink(run.evalGroupId)]);
   body.append(el("h3", "Session"), table(session));
   if (run.metadata && Object.keys(run.metadata).length) body.append(block("Metadata", run.metadata));

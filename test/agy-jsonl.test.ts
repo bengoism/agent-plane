@@ -91,7 +91,7 @@ test("only exact priced Gemini effort IDs are accepted and only for agy", () => 
   }
   for (const id of ["gemini-4-carbon-xhigh", "gemini-4-argon-low", "gemini-4-neon", "gemini-4-hydrogen-max"]) {
     assert(!valid("agy", id));
-    assert.throws(() => priceUsdNanos(id, snapshot));
+    if (id !== "gemini-4-neon") assert.throws(() => priceUsdNanos(id, snapshot));
   }
   for (const id of ["claude-opus-5-5", "gpt-6.3-astra"]) assert(!valid("agy", id));
   assert.throws(() => priceUsdNanos(model, { ...snapshot, cacheWriteInputTokens: 1 }));
