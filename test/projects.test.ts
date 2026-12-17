@@ -402,3 +402,42 @@ test("SQLite upgrades a version 1 catalog without replacing a custom browser-off
       [["browser-office", "custom", false, false], ["dev", "dev", true, true], ["minimal", "minimal", true, false]]);
   } finally { store.close(); }
 });
+
+test("keyrings reject ambiguous entries, invalid IDs and noncanonical keys without echoing input", async () => {
+  const raw = randomSecret().toString("base64");
+  const entries = Array.from({ length: 9 }, (_, i) => `kid${i}:${raw}`);
+  for (const bad of [":" + raw, "a b:" + raw, "🔑:" + raw, "a".repeat(65) + ":" + raw, "k1:", "k1:" + raw.slice(0, -1),
+    "k1:" + raw + ":extra", `k1:${raw},k1:${raw}`, `k1:${raw},`, `${raw},k2:${raw}`, `k1:${raw},${raw}`, entries.join(",")]) {
+    await assert.rejects(Effect.runPromise(encryptionKey(bad)), { _tag: "CryptoError" });
+  }
+  await Effect.runPromise(encryptionKey(entries.slice(0, 8).join(",")));
+});
+
+test("v2 binds the exact key ID, project and field and reads old v1 and v2 until retirement", async () => {
+  const old = randomSecret().toString("hex"), fresh = randomSecret().toString("base64");
+  const input = crypto.randomUUID();
+  await Effect.runPromise(Effect.gen(function*() {
+    const legacy = yield* encryptionKey(old);
+    const previous = yield* encryptionKey("k1:" + old);
+    const ring = yield* encryptionKey(`k2:${fresh},k1:${old}`);
+    const final = yield* encryptionKey("k2:" + fresh);
+    for (const key of [legacy, previous]) {
+      const enc = yield* seal(key, "alpha", "webhook_secret", input);
+      assert.equal(yield* open(ring, "alpha", "webhook_secret", enc), input);
+      assert(yield* Effect.isFailure(open(final, "alpha", "webhook_secret", enc)));
+    }
+    const enc = yield* seal(ring, "alpha", "webhook_secret", input);
+    assert.deepEqual(enc.subarray(0, 4), Buffer.of(2, 2, 107, 50));
+    assert.equal(enc.length, input.length + 32);
+    assert.equal(yield* open(final, "alpha", "webhook_secret", enc), input);
+    const sameBytes = yield* encryptionKey(`k2:${fresh},k3:${fresh}`);
+    const swapped = yield* encryptionKey(`k2:${old},k3:${fresh}`);
+    const tampered = Buffer.from(enc);
+    tampered.write("k3", 2);
+    for (const check of [
+      open(sameBytes, "alpha", "webhook_secret", tampered), open(swapped, "alpha", "webhook_secret", enc),
+      open(ring, "beta", "webhook_secret", enc), open(ring, "alpha", "provider_keys", enc),
+      open(ring, "alpha", "webhook_secret", enc.subarray(0, -1)), open(ring, "alpha", "webhook_secret", Buffer.of(2)),
+    ]) assert(yield* Effect.isFailure(check));
+  }));
+});

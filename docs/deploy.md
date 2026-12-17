@@ -25,8 +25,9 @@ export -n DATABASE_MIGRATOR_URL
 Bootstrap runs migrations, creates the restricted `plane_backend` login and
 saves credentials in a private 0600 file. Back it up outside the repository.
 It generates `ENCRYPTION_KEY` unless supplied as 64 hex characters or 32 bytes
-in standard padded base64. Keep the same key across deployments and restores.
-Replacing it requires re-encrypting every project secret first.
+in standard padded base64, or as a [keyring](self-host.md#rotate-encryption_key).
+Keep the matching keys for restores. Follow the rotation procedure before
+retiring a key.
 
 The default database has no projects. To seed projects during bootstrap,
 append `--projects alpha:dev,beta:minimal`. The bootstrap checks enabled

@@ -12,7 +12,7 @@ const env = process.env;
 const dir = env.AGENT_PLANE_DIR ?? ".agent-plane";
 if (!env.ADMIN_TOKEN) throw new Error("Set ADMIN_TOKEN");
 const key = await Effect.runPromise(encryptionKey(env.ENCRYPTION_KEY ?? "")).catch(() => {
-  throw new Error("Set ENCRYPTION_KEY to 32 bytes encoded as base64 or hex");
+  throw new Error("Set ENCRYPTION_KEY to a 32-byte base64 or hex key or a comma-separated kid:key list");
 });
 const storage = LocalStoreLayer(dir);
 await Effect.runPromise(Effect.gen(function*() {

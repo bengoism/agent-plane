@@ -5,6 +5,7 @@ import { profileSlug, type Environment } from "../contracts/environments.ts";
 import { agyModels } from "../contracts/pricing.ts";
 import { label, RunContract, type RunnerKind } from "../contracts/index.ts";
 import type { HarnessLayer } from "../runner/harness.ts";
+import type { Keyring } from "../storage/crypto.ts";
 import type { ProjectRecord } from "../storage/index.ts";
 
 export interface LimitEnv {
@@ -27,7 +28,7 @@ export function capacity(env: LimitEnv) {
 
 export interface Options {
   limits?: ReturnType<typeof capacity>;
-  encryptionKey: CryptoKey;
+  encryptionKey: Keyring;
   platform?: { codexApiKey?: string; anthropicApiKey?: string; geminiApiKey?: string };
   adapters: Partial<Record<RunnerKind, HarnessLayer>>;
   runnerAvailable?: (value: Environment) => boolean;

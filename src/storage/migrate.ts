@@ -6,7 +6,7 @@ import { Effect } from "effect";
 import { ProvisionError } from "../errors.ts";
 
 export interface MigrationTx {
-  query(sql: string, params?: string[]): Promise<Record<string, unknown>[]>;
+  query(sql: string, params?: (string | null)[]): Promise<Record<string, unknown>[]>;
   exec(sql: string): Promise<void>;
 }
 export type MigrationDatabase = <A>(work: (tx: MigrationTx) => Promise<A>, signal: AbortSignal) => Promise<A>;

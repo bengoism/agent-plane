@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,13 +8,17 @@ import { parseEnv } from "node:util";
 import { PGlite } from "@electric-sql/pglite";
 import { Context, Effect, Layer } from "effect";
 import { bootstrap, bootstrapDatabase } from "../scripts/bootstrap.ts";
+import { rekey } from "../scripts/rekey.ts";
+import { emptyUsage } from "../src/contracts/usage.ts";
+import { Harness } from "../src/runner/harness.ts";
+import { delivery, WebhookDispatcher } from "../src/server/dispatcher.ts";
 import { StorageError } from "../src/errors.ts";
 import { hash } from "../src/server/config.ts";
 import { createFetchHandler } from "../src/server/fetch.ts";
 import { NodeWebhooks } from "../src/server/webhooks.ts";
 import { migrate, type MigrationDatabase } from "../src/storage/migrate.ts";
 import { ControlPlaneStore } from "../src/storage/index.ts";
-import { encryptionKey, open } from "../src/storage/crypto.ts";
+import { encryptionKey, open, randomSecret, seal } from "../src/storage/crypto.ts";
 import { PgStoreLayer, type Transaction } from "../src/storage/pg-store.ts";
 import { R2BlobStoreLayer } from "../src/storage/r2-store.ts";
 
@@ -27,6 +32,15 @@ async function setup(t: TestContext) {
     exec: async sql => { await tx.exec(sql); },
   }));
   return { db, database, dir, out: join(dir, "private", "bootstrap.env") };
+}
+
+async function backend(db: PGlite) {
+  await db.exec("SET SESSION AUTHORIZATION plane_backend");
+  const transact: Transaction = work => Effect.tryPromise({
+    try: () => db.transaction(tx => work(async (sql, params) => (await tx.query<Record<string, unknown>>(sql, params)).rows)),
+    catch: () => new StorageError(),
+  });
+  return Effect.runPromise(Effect.scoped(Layer.build(PgStoreLayer(transact))));
 }
 
 test("migrate sorts files, rolls back the batch and ledger, skips repeats and rejects drift", async t => {
@@ -79,12 +93,7 @@ test("bootstrap reuses private credentials, hashes raw bytes and authenticates t
   assert(updated.PROJECT_ALPHA_API_KEY === env.PROJECT_ALPHA_API_KEY && updated.PROJECT_THIRD_API_KEY);
   assert.equal(updated.ENCRYPTION_KEY, env.ENCRYPTION_KEY);
 
-  await db.exec("SET SESSION AUTHORIZATION plane_backend");
-  const transact: Transaction = work => Effect.tryPromise({
-    try: () => db.transaction(tx => work(async (sql, params) => (await tx.query<Record<string, unknown>>(sql, params)).rows)),
-    catch: () => new StorageError(),
-  });
-  const context = await Effect.runPromise(Effect.scoped(Layer.build(PgStoreLayer(transact))));
+  const context = await backend(db);
   const rows = await Effect.runPromise(Context.get(context, ControlPlaneStore).projects());
   assert(rows[0]!.apiKeyHash.equals(hash(env.PROJECT_ALPHA_API_KEY!)));
   assert.equal(await Effect.runPromise(open(key, rows[0]!.id, "webhook_secret", rows[0]!.webhookSecretEnc!)), env.PROJECT_ALPHA_WEBHOOK_SECRET);
@@ -132,4 +141,95 @@ test("database-only bootstrap repeats without changing existing projects or gene
   const before = (await db.query("SELECT * FROM projects")).rows;
   assert((await run()).every(line => line.startsWith("applied ")));
   assert.deepEqual((await db.query("SELECT * FROM projects")).rows, before);
+});
+
+test("bootstrap reuses a named keyring and rejects conflicting or invalid overrides", async t => {
+  const { database, out } = await setup(t);
+  const primary = "k2:" + randomSecret().toString("base64");
+  const ring = primary + ",k1:" + randomSecret().toString("hex");
+  const run = (force: boolean, encryptionKey?: string) =>
+    Effect.runPromise(bootstrap(database, { out, projects: ["alpha:minimal"], force, encryptionKey }));
+  await assert.rejects(run(false, ring + ","), { message: "Invalid ENCRYPTION_KEY" });
+  await run(false, ring);
+  const file = await readFile(out, "utf8");
+  await run(true);
+  await run(true, ring);
+  await assert.rejects(run(true, primary), { message: "ENCRYPTION_KEY differs from bootstrap file" });
+  assert(file === await readFile(out, "utf8") && parseEnv(file).ENCRYPTION_KEY === ring);
+});
+
+test("backend rekeys both project fields and authenticates runs, signed hooks and follow-ups with only k2", async t => {
+  const { db, database, out } = await setup(t);
+  await Effect.runPromise(bootstrap(database, { out, projects: ["alpha:minimal,beta:minimal"] }));
+  const env = parseEnv(await readFile(out, "utf8"));
+  const old = await Effect.runPromise(encryptionKey(env.ENCRYPTION_KEY!));
+  const primary = "k2:" + randomSecret().toString("base64");
+  const ring = primary + ",k1:" + env.ENCRYPTION_KEY;
+  const context = await backend(db);
+  const store = Context.get(context, ControlPlaneStore);
+  const read = () => Effect.runPromise(store.projects());
+  const [project] = await read();
+  const provider = crypto.randomUUID();
+  assert(project);
+  project.webhookUrl = "https://hooks.example.org/notify";
+  project.providerKeysEnc = await Effect.runPromise(seal(old, project.id, "provider_keys", JSON.stringify({ codexApiKey: provider })));
+  assert(await Effect.runPromise(store.saveProject(project)));
+  const before = await read();
+  const run = (raw: string, ...args: string[]) => Effect.runPromise(rekey(database, { ENCRYPTION_KEY: raw }, args));
+  await assert.rejects(run(primary), /Rekey failed/);
+  await assert.rejects(run(ring, "--dry"), /Usage/);
+  const preview = ["Projects scanned: 2. Fields scanned: 3. Would re-encrypt: 3. Already current: 0."];
+  assert.deepEqual(await run(ring, "--dry-run"), preview);
+  assert.deepEqual(await Effect.runPromise(rekey(database, { ENCRYPTION_KEY: ring, npm_config_dry_run: "true" }, [])), preview);
+  assert.deepEqual(await read(), before);
+  assert.deepEqual(await run(ring), ["Projects scanned: 2. Fields scanned: 3. Re-encrypted: 3. Already current: 0."]);
+  const after = await read();
+  assert(!await Effect.runPromise(store.saveProject(before[0]!)));
+  assert.deepEqual(await run(ring), ["Projects scanned: 2. Fields scanned: 3. Re-encrypted: 0. Already current: 3."]);
+  assert.deepEqual(await run(primary), await run(ring));
+  await assert.rejects(run("k2:" + randomSecret().toString("hex"), "--dry-run"), /Rekey failed/);
+  assert.deepEqual(await read(), after);
+
+  // A partial rotation must preserve an already current field byte for byte.
+  const previous = await Effect.runPromise(encryptionKey("k1:" + env.ENCRYPTION_KEY));
+  const webhookSecretEnc = await Effect.runPromise(seal(previous, project.id, "webhook_secret", env.PROJECT_ALPHA_WEBHOOK_SECRET!));
+  assert(await Effect.runPromise(store.saveProject({ ...after[0]!, webhookSecretEnc })));
+  const mixed = await read();
+  await assert.rejects(run(primary), /Rekey failed/);
+  assert.deepEqual(await read(), mixed);
+  assert.deepEqual(await run(ring), ["Projects scanned: 2. Fields scanned: 3. Re-encrypted: 1. Already current: 2."]);
+  assert.deepEqual((await read())[0]!.providerKeysEnc, after[0]!.providerKeysEnc);
+
+  const used: string[] = [], signatures: boolean[] = [];
+  const adapter = Layer.succeed(Harness, {
+    kind: "codex",
+    run: ctx => Effect.sync(() => {
+      used.push(ctx.apiKey!);
+      return { runId: ctx.config.runId, usage: emptyUsage(), durationMs: 1, outcome: "completed" as const };
+    }),
+  });
+  const hooks = Layer.succeed(WebhookDispatcher, {
+    destination: raw => Effect.succeed({ url: new URL(raw), host: "hooks.example.org", address: "127.0.0.1" }),
+    deliver: delivery((_target, headers, body) => Effect.sync(() => {
+      const key = Buffer.from(env.PROJECT_ALPHA_WEBHOOK_SECRET!.slice(6), "base64");
+      const data = `${headers["webhook-id"]}.${headers["webhook-timestamp"]}.${body}`;
+      signatures.push(headers["webhook-signature"] === "v1," + createHmac("sha256", key).update(data).digest("base64"));
+    })),
+  });
+  const blobs = R2BlobStoreLayer({ async put() {}, async delete() {}, async get() { return null; } });
+  const app = await createFetchHandler({ encryptionKey: await Effect.runPromise(encryptionKey(primary)), adapters: { codex: adapter } },
+    Layer.merge(Layer.succeedContext(context), blobs), hooks, async file => file);
+  t.after(() => Effect.runPromise(app.dispose));
+  const post = async (path: string, body: unknown) => {
+    const response = await app.fetch(new Request("https://test/v1/runs" + path, { method: "POST", body: JSON.stringify(body),
+      headers: { authorization: "Bearer " + env.PROJECT_ALPHA_API_KEY, "content-type": "application/json" } }));
+    assert.equal(response.status, 202);
+    await app.idle();
+    return response.json();
+  };
+  const { runId } = await post("", { harness: "codex", model: "gpt-6.3-astra", prompt: "go",
+    budget: { maxUsd: 4, softWarnUsd: 3, timeoutMs: 3000 } });
+  await post("/" + runId + "/messages", { text: "again" });
+  assert(used.length === 2 && used.every(value => value === provider));
+  assert.deepEqual(signatures, [true, true]);
 });

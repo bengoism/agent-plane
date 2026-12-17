@@ -3,7 +3,7 @@ import { profileSlug as defaultProfile } from "../contracts/environments.ts";
 import { decode } from "../contracts/index.ts";
 import { ConflictError, CryptoError, NotFoundError, type StorageError } from "../errors.ts";
 import { ControlPlaneStore, type ProjectRecord } from "../storage/index.ts";
-import { newCredentials, open, seal } from "../storage/crypto.ts";
+import { newCredentials, open, seal, type Keyring } from "../storage/crypto.ts";
 import { requireEnvironment } from "./environments.ts";
 import { hash, money, type Options } from "./config.ts";
 import { WebhookDispatcher } from "./dispatcher.ts";
@@ -38,7 +38,7 @@ const patch = S.Struct({
   })),
 }).check(S.makeFilter(v => Object.keys(v).length > 0));
 
-export const providerKeys = Effect.fnUntraced(function*(key: CryptoKey, p: ProjectRecord) {
+export const providerKeys = Effect.fnUntraced(function*(key: Keyring, p: ProjectRecord) {
   if (!p.providerKeysEnc) return {} as typeof keys.Type;
   const raw = yield* open(key, p.id, "provider_keys", p.providerKeysEnc);
   return yield* Effect.try({
@@ -61,7 +61,7 @@ const lookup = Effect.fnUntraced(function*(slug: string) {
   return project;
 });
 
-const configure = Effect.fnUntraced(function*(key: CryptoKey, p: ProjectRecord, input: typeof patch.Type) {
+const configure = Effect.fnUntraced(function*(key: Keyring, p: ProjectRecord, input: typeof patch.Type) {
   if (input.webhookUrl) yield* (yield* WebhookDispatcher).destination(input.webhookUrl);
   if (input.webhookUrl !== undefined) p.webhookUrl = input.webhookUrl;
   if (input.monthlyBudgetUsd !== undefined) {
@@ -84,7 +84,7 @@ const configure = Effect.fnUntraced(function*(key: CryptoKey, p: ProjectRecord, 
   return false;
 });
 
-export const provision = Effect.fnUntraced(function*(key: CryptoKey, body: unknown, available?: Options["runnerAvailable"]) {
+export const provision = Effect.fnUntraced(function*(key: Keyring, body: unknown, available?: Options["runnerAvailable"]) {
   const input = yield* decode(create, body);
   const { slug, name, defaultProfile } = input;
   yield* requireEnvironment(defaultProfile, available);

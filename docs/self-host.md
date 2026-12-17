@@ -118,11 +118,55 @@ for custom Dockerfiles, browser tools, API examples and upgrades.
   Follow-up sessions end at restart. Adding `-v` to `down` deletes data.
 - **Back up all three parts together.** Stop new runs, let active turns
   finish and stop the control plane. Take a PostgreSQL backup (including
-  roles), snapshot the `traces` volume, and keep the original 32-byte
+  roles), snapshot the `traces` volume, and keep the matching
   `ENCRYPTION_KEY` in a separate secret store. Encrypt backups and test
-  restoring them on an isolated host. Restore the matching key before
+  restoring them on an isolated host. Restore the matching keys before
   starting the application. Changing the key in `.env` cannot re-encrypt
   existing project secrets.
+
+## Rotate ENCRYPTION_KEY
+
+A single 32-byte key (hex or standard padded base64) still writes v1.
+A keyring accepts up to eight comma-separated `id:key` entries without
+spaces. Use unique, case-sensitive IDs of 1–64 ASCII letters, digits,
+dots, underscores or hyphens. IDs are visible in v2 ciphertexts. Never
+reuse an ID for different key material.
+
+1. **Deploy both keys, new one first.** Generate a fresh 32-byte key and set
+   `ENCRYPTION_KEY="k2:<new>,k1:<old>"` in your secret store (for example
+   AWS Secrets Manager), Cloudflare secret or private Compose `.env`.
+   Keep any existing IDs. A previously unnamed key can become `k1`.
+   The first entry writes v2. Reads select the matching ID for v2 or try
+   the ring for v1. Cut over the single coordinator before rekeying.
+   Readers with only the old configuration cannot open new writes.
+2. **Re-encrypt online.** Use the same keyring and a direct PostgreSQL
+   `DATABASE_URL` for `plane_backend`. Run from the checkout with those
+   variables exported. In Compose, prefix each command with
+   `docker compose exec -T control-plane` to use its environment.
+
+   ```sh
+   npm run db:rekey -- --dry-run
+   npm run db:rekey
+   npm run db:rekey -- --dry-run
+   ```
+
+   The scan authenticates every stored provider configuration and webhook
+   secret. Each changed project commits separately and advances its revision
+   to prevent a concurrent save from restoring old ciphertext. Retry a
+   concurrent request if it returns “Project changed, retry”. If the scan
+   fails, keep both keys, correct the problem and rerun. Already current
+   fields are left untouched.
+3. **Retire the old key** only after all writers use `k2` and the final scan
+   reports zero fields to re-encrypt. Deploy `ENCRYPTION_KEY="k2:<new>"`.
+   Keep the ID prefix even with one key. Retain the old key separately for
+   backups that need it. Keep any private bootstrap file in sync before
+   reusing it with `--force`.
+
+The database stays online throughout re-encryption. Changing startup secrets
+still requires a rollout. For single-host Compose, drain active turns before
+each `docker compose up -d --build`. Recreating the coordinator briefly
+interrupts service and ends in-memory follow-up sessions. The command covers
+PostgreSQL only. Keep the keys needed by any local development SQLite files.
 
 ## Running the Node entry point separately
 

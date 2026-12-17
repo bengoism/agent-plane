@@ -18,7 +18,8 @@ data. Remove tokens, request bodies, traces and identifying details.
 - **Stored secrets.** [AES-256-GCM](src/storage/crypto.ts) protects the webhook
   secret and provider configuration with fresh 12-byte IVs. Authenticated
   additional data binds each ciphertext to `projectId:webhook_secret` or
-  `projectId:provider_keys`. Back up the 32-byte encryption key separately.
+  `projectId:provider_keys`. With a [keyring](docs/self-host.md#rotate-encryption_key),
+  v2 appends `:kid` to that binding. Back up the keys separately.
 - **Runners.** For Codex, Antigravity CLI and Claude SDK, the [loopback proxy](src/runner/mcp-proxy.ts)
   injects MCP tokens and extra headers in memory. Treat the private URLs as
   credentials. Provider API keys enter the child environment. Managed Agents
