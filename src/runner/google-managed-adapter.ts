@@ -109,10 +109,15 @@ export class GoogleManagedHarnessAdapter implements HarnessAdapter {
     if (session && !sandbox) yield* lookup(false);
     const removed = sandbox ? yield* remove("environments/" + sandbox) : !session;
     const paths = credentialIds.map(id => "credentials/" + id);
-    // Keep the lookup source while the sandbox is unresolved or deletion is pending.
-    if (removed && !this.options.retainInteractions) paths.push(...interactions.map(id => "interactions/" + id));
+    // When the durable handle lacks the sandbox ID, keep its lookup source
+    // until every other cleanup has succeeded, including credential deletion.
+    const lookupId = !environmentId && !this.options.retainInteractions ? session : undefined;
+    if (removed && !this.options.retainInteractions) {
+      paths.push(...interactions.filter(id => id !== lookupId).map(id => "interactions/" + id));
+    }
     const results = yield* Effect.forEach(paths, remove, { concurrency: 4 });
     if (!cancelled || !removed || results.includes(false)) return yield* failure();
+    if (lookupId && !(yield* remove(interaction))) return yield* failure();
   });
 
   run = Effect.fnUntraced({ self: this }, function*(ctx: RunContext, emit: Emit) {

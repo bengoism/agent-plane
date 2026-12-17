@@ -185,3 +185,24 @@ test("ambiguous creates and unresolved environments stay pending for recovery", 
   assert.deepEqual(calls, ["DELETE credentials/temp", "DELETE credentials/temp", "POST interactions/turn/cancel",
     "GET interactions/turn"]);
 });
+
+test("failed credential deletion preserves the interaction used to recover a missing environment ID", async () => {
+  const calls: string[] = [];
+  let failed = false;
+  const adapter = new GoogleManagedHarnessAdapter({ apiKey, fetch: async (target, init) => {
+    const path = String(target).split("v1beta/")[1]!;
+    calls.push(init!.method + " " + path);
+    if (path === "credentials/temp" && !failed) {
+      failed = true;
+      return new Response(null, { status: 500 });
+    }
+    return Response.json({ environment_id: "sandbox" });
+  } });
+  const close = () => Effect.runPromise(adapter.closeSession("turn", undefined, true,
+    { credentialIds: ["temp"], interactionIds: ["turn"] }));
+  await assert.rejects(close());
+  assert(!calls.includes("DELETE interactions/turn"));
+  await close();
+  assert.equal(calls.at(-1), "DELETE interactions/turn");
+  assert.equal(calls.filter(c => c === "DELETE credentials/temp").length, 2);
+});
