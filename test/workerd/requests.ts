@@ -1,3 +1,4 @@
+import { GoogleManagedHarnessAdapter } from "../../src/runner/google-managed-adapter.ts";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { R2BlobStore } from "../../src/storage/r2-store.ts";
 import { exerciseContainer } from "./container.ts";
@@ -50,6 +51,25 @@ export default {
     }
     const params = new URL(request.url).searchParams;
     const end = params.get("end");
+    if (end === "google") {
+      const calls: string[] = [];
+      const adapter = new GoogleManagedHarnessAdapter({ apiKey: "test", fetch: async (url, init) => {
+        const req = new Request(url, init);
+        if (req.redirect !== "manual" || !init?.signal) throw new Error();
+        calls.push(req.method);
+        if (req.method === "DELETE") return new Response(null, { status: 204 });
+        const interaction = { id: "one", environment_id: "env", status: "completed",
+          usage: { total_input_tokens: 100, total_output_tokens: 1, total_thought_tokens: 2 } };
+        return new Response(["interaction.created", "interaction.completed"].map(event_type =>
+          "data: " + JSON.stringify({ event_type, interaction }) + "\n\n").join(""));
+      } });
+      const result = await Effect.runPromise(Effect.scoped(adapter.run({
+        environment: { allowShell: true, imageRef: "dev", resourceTier: "standard-1", egressMode: "restricted", allowedHosts: [] },
+        config: { runId: "run", prompt: "hello", harness: "google-managed", model: "gemini-4-neon",
+          containerProfile: "dev", allowShell: true, mcpServers: [], budget: { maxUsd: 1, softWarnUsd: 0.5, timeoutMs: 3000 } },
+      }, () => {})));
+      return Response.json({ calls, outcome: result.outcome, output: result.usage.outputTokens });
+    }
     if (end === "trace") {
       let trace = "";
       const store = new R2BlobStore({

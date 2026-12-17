@@ -7,6 +7,12 @@ export class ValidationError extends Data.TaggedError("ValidationError")<{
   message: "Invalid request" | "Invalid JSON" | "Invalid filter" | "Invalid event cursor"
     | "Environment unavailable" | "Invalid eval group" | "Unconfigured MCP URL" | "Webhook signing unavailable";
 }> {}
+export class GooglePolicyError extends Data.TaggedError("GooglePolicyError")<{
+  message: "Google requires shell access or at least one MCP server"
+    | "Google requires lowercase MCP names and Streamable HTTP over HTTPS"
+    | "Google does not support extra MCP headers securely"
+    | "Start a new Google run after changing shell access";
+}> {}
 export class ContentTypeError extends Data.TaggedError("ContentTypeError") {}
 export class PayloadTooLargeError extends Data.TaggedError("PayloadTooLargeError") {}
 export class ConflictError extends Data.TaggedError("ConflictError")<{

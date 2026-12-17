@@ -90,7 +90,14 @@ for Opus or 1,500 for [Sonnet 5.5](https://platform.claude.com/docs/en/models/so
   model, the SDK adapter estimates its cost at the main rate until the model
   is known. Published costs never decrease. The fallback `result.usage` covers
   only the main loop, so the adapter keeps observed subagent usage separately.
-- [Managed Agents](../src/runner/anthropic-managed-adapter.ts) polls ordered
+- [Google managed agents](../src/runner/google-managed-adapter.ts) read
+  cumulative usage for one interaction at each metered step and at completion.
+  Input includes cache reads. Output adds thought tokens. The adapter divides
+  the remaining budget by the model's output rate to set `max_total_tokens`
+  (at most one million). This can stop runs early. Google checks between
+  steps, excludes cached tokens from the cap and can overshoot by a full
+  step. An incomplete interaction reports `budget.exceeded`.
+- [Anthropic Managed Agents](../src/runner/anthropic-managed-adapter.ts) polls ordered
   event pages, deduplicates IDs and reads cumulative session snapshots.
   The adapter sets a [provider budget](https://platform.claude.com/docs/en/managed-agents/sessions)
   in whole cents at session creation. The provider may count runtime and
@@ -100,8 +107,8 @@ for Opus or 1,500 for [Sonnet 5.5](https://platform.claude.com/docs/en/models/so
 
 The coordinator emits `budget.warning` at the observed `softWarnUsd`
 threshold. At or above the effective ceiling it stops the harness and records
-`budget.exceeded`. A follow-up gets a new timeout. Codex, agy and SDK receive
-the remaining run budget. Managed sessions retain cumulative usage.
+`budget.exceeded`. A follow-up gets a new timeout. Codex, agy, Google and SDK receive
+the remaining run budget. Anthropic managed sessions retain cumulative usage.
 
 - **Codex** revokes MCP, sends SIGTERM to the process group, checks every
   50 ms and escalates to SIGKILL after 500 ms if needed. Stdout and OTLP
@@ -123,7 +130,7 @@ earlier spend out of the new month without resetting the run ceiling.
 The Projects view shows measured spend. For admission the coordinator instead
 reserves the greater of observed cost and ceiling for each running job, less
 any prior-month base. It serializes this check per project and caps new work
-at the remaining balance. Managed ceilings round down to whole cents.
+at the remaining balance. Anthropic managed ceilings round down to whole cents.
 If no additional spend fits, admission returns HTTP 402.
 
 For example, with a $10 monthly limit, $6 in completed runs and an active

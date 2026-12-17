@@ -1,3 +1,4 @@
+import { GoogleManagedHarnessAdapter } from "../src/runner/google-managed-adapter.ts";
 import { checkAssets } from "./ui-assets.ts";
 import { Effect, Layer } from "effect";
 import { TestClock } from "effect/testing";
@@ -698,4 +699,69 @@ test("SSE capacity covers admin streams and returns on disconnect and EOF", asyn
   await call(path + "/cancel", alpha, {});
   await events(path);
   await events(path);
+});
+
+const google = { ...spec, harness: "google-managed", model: "gemini-4-hydrogen" };
+test("Google rejects unsafe tools and provider resource injection before admission", async t => {
+  const { options, call, beta, store } = await setup(t);
+  options.platform!.geminiApiKey = randomUUID();
+  const server = { name: "test", url: "https://example.test/mcp", bearerToken: randomUUID() };
+  for (const mcpServers of [[], [{ ...server, name: "Name" }], [{ ...server, transport: "sse" }],
+    [{ ...server, headers: { "X-Test": "synthetic" } }]]) {
+    assert.equal((await call("/v1/runs", beta, { ...google, mcpServers })).status, 422);
+  }
+  for (const input of [{ agent: "other" }, { mcpServers: [{ ...server, credential: "other" }] },
+    { previous_interaction_id: "other" }, { environment: "other" }, { model: "gemini-4-neon-low" }]) {
+    assert.equal((await call("/v1/runs", beta, { ...google, ...input })).status, 400);
+  }
+  assert.deepEqual(await Effect.runPromise(store.list({})), []);
+});
+
+test("Google follow-ups reuse the environment, charge per turn and recover all IDs after cleanup failure", async t => {
+  const f = await setup(t);
+  f.options.platform!.geminiApiKey = randomUUID();
+  const calls: string[] = [];
+  let turn = 0, fail = true;
+  f.options.googleManaged = GoogleManagedHarnessAdapter.layer({ apiKey: randomUUID(), fetch: async (target, init) => {
+    const req = new Request(target, init);
+    const path = req.url.split("v1beta/")[1]!;
+    calls.push(path);
+    if (path !== "interactions") return new Response(null, { status: fail && path === "interactions/i1" ? 503 : 204 });
+    const body = await req.json();
+    assert.equal(body.input, turn ? "next" : "hello");
+    assert.equal(body.previous_interaction_id, turn ? "i1" : undefined);
+    assert.equal(body.environment.environment_id, turn ? "sandbox" : undefined);
+    assert(body.system_instruction && body.stream && body.store && body.background);
+    assert.deepEqual(body.tools, [{ type: "code_execution" }]);
+    assert.equal(body.agent_config.model, google.model);
+    assert.equal(body.agent_config.max_total_tokens, turn ? 110 : 113);
+    const interaction = { id: "i" + ++turn, environment_id: "sandbox" };
+    const usage = { total_input_tokens: 5, total_output_tokens: 1, total_thought_tokens: 1 };
+    const frames = [{ event_type: "interaction.created", interaction },
+      { event_type: "interaction.completed", interaction: { ...interaction, status: "completed", usage } }];
+    return new Response(frames.map(e => "data: " + JSON.stringify(e) + "\n\n").join(""));
+  } });
+  const path = await f.start({ ...google, model: undefined,
+    budget: { maxUsd: 0.00085, softWarnUsd: 0.00004, timeoutMs: 2000 } });
+  await f.events(path);
+  assert.equal((await f.call(path + "/messages", f.alpha, { text: "next" })).status, 202);
+  const events = await f.events(path);
+  assert.equal(events.filter(e => e.type === "budget.warning").length, 1);
+  const run = await (await f.call(path)).json();
+  assert.equal(run.usage.costUsdNanos, 45000);
+  assert.equal(run.externalSessionId, "i2");
+  assert.equal(run.externalEnvironmentId, "sandbox");
+  assert(!JSON.stringify(run).includes("credentialIds"));
+  const rotate = () => fetch(f.base + "/v1/projects/alpha", {
+    method: "PATCH", headers: { authorization: "Bearer " + f.admin, "content-type": "application/json" },
+    body: JSON.stringify({ providerKeys: { geminiApiKey: randomUUID() } }),
+  });
+  assert.equal((await rotate()).status, 409);
+  assert.equal((await f.call(path + "/messages", f.alpha, { text: "again" })).status, 409);
+  assert.deepEqual((await Effect.runPromise(f.store.handles()))[0]?.google?.interactionIds, ["i1", "i2"]);
+  fail = false;
+  await Effect.runPromise(recover(f.options).pipe(Effect.provideService(ControlPlaneStore, f.store)));
+  assert.deepEqual(calls.slice(-4), ["interactions/i2/cancel", "environments/sandbox", "interactions/i2", "interactions/i1"]);
+  assert.deepEqual(await Effect.runPromise(f.store.handles()), []);
+  assert.equal((await rotate()).status, 200);
 });

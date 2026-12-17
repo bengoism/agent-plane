@@ -2,7 +2,7 @@ import { timingSafeEqual, createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
 import { Effect, Fiber, Layer, ManagedRuntime, Schema as S } from "effect";
-import { decode, RunContract } from "../contracts/index.ts";
+import { decode, isHostedHarness, RunContract } from "../contracts/index.ts";
 import { PayloadTooLargeError, ValidationError } from "../errors.ts";
 import { traceFrameBytes } from "../contracts/stream.ts";
 import { publicAddress, sendPinned } from "../server/webhooks.ts";
@@ -86,7 +86,7 @@ export function createContainerServer(secret: string, adapters: HarnessRegistry 
     receiving.add(pending);
     const input = await runtime.runPromiseExit(read.pipe(Effect.flatMap(value => decode(RunContract, value))));
     receiving.delete(pending);
-    if (input._tag === "Failure" || input.value.harness === "anthropic-managed") return res.writeHead(400).end();
+    if (input._tag === "Failure" || isHostedHarness(input.value.harness)) return res.writeHead(400).end();
     const config = input.value;
     if (config.allowShell && !allowShellEnabled) return res.writeHead(403).end();
     const { runId } = config;

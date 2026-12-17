@@ -2,7 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { Cause, Effect, Layer, ManagedRuntime, Option, Schema as S } from "effect";
 import { decode, label, RunContract } from "../contracts/index.ts";
 import { AuthError, CapacityError, ForbiddenError, NotFoundError, ValidationError, StorageError, PayloadTooLargeError,
-  ContentTypeError, type CryptoError, type MonthlyBudgetExceededError, type ProviderUnavailableError, type ConflictError, type UnavailableError, type WebhookSsrfError,
+  ContentTypeError, type GooglePolicyError, type CryptoError, type MonthlyBudgetExceededError, type ProviderUnavailableError, type ConflictError, type UnavailableError, type WebhookSsrfError,
   type WebhookDeliveryError, type McpProxyError, type HarnessError } from "../errors.ts";
 import { statuses, type Run, ControlPlaneStore, TraceBlobStore } from "../storage/index.ts";
 import { capacity, hash, message, models, type Options } from "./config.ts";
@@ -40,7 +40,7 @@ const body = Effect.fnUntraced(function*(req: Request) {
 });
 
 type HttpError = AuthError | CapacityError | ForbiddenError | NotFoundError | ValidationError | StorageError | PayloadTooLargeError
-  | CryptoError | MonthlyBudgetExceededError | ProviderUnavailableError | ContentTypeError | ConflictError | UnavailableError | WebhookSsrfError | WebhookDeliveryError | McpProxyError | HarnessError;
+  | GooglePolicyError | CryptoError | MonthlyBudgetExceededError | ProviderUnavailableError | ContentTypeError | ConflictError | UnavailableError | WebhookSsrfError | WebhookDeliveryError | McpProxyError | HarnessError;
 
 function respondError(cause: Cause.Cause<HttpError>) {
   const fail = (status: number, error: string) => json(status, { error });
@@ -52,6 +52,7 @@ function respondError(cause: Cause.Cause<HttpError>) {
     case "ProviderUnavailableError": return fail(422, "Missing provider credentials for this harness");
     case "ForbiddenError": return fail(403, "Forbidden");
     case "NotFoundError": return fail(404, "Not found");
+    case "GooglePolicyError": return fail(422, error.message);
     case "ValidationError": return fail(400, error.message);
     case "WebhookSsrfError": return fail(400, "Invalid webhook destination");
     case "ConflictError": return fail(409, error.message);

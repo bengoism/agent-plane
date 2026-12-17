@@ -38,6 +38,7 @@ function snapshot(r: Row): Run {
     id: String(r.id), project: String(r.slug), model: String(r.model), profile: r.profile as Run["profile"],
     harness: r.harness as Run["harness"], status: r.status as Run["status"],
     evalGroupId: r.eval_group_id as string ?? undefined, externalSessionId: r.external_session_id as string ?? undefined,
+    externalEnvironmentId: (r.cleanup_handle as CleanupHandle | null)?.google?.environmentId,
     usage: { inputTokens: number(r.input_tokens), outputTokens: number(r.output_tokens),
       cachedInputTokens: number(r.cached_input_tokens), cacheWriteInputTokens: number(r.cache_write_input_tokens),
       costUsdNanos: number(r.cost_nanodollars) },

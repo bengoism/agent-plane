@@ -47,6 +47,7 @@ function config(env: NodeJS.ProcessEnv) {
       adminToken: token("ADMIN_TOKEN"), localInspector: false,
       publicOrigin: env.PUBLIC_ORIGIN ? publicOrigin() : undefined,
       limits: capacity(env),
+      retainGoogleInteractions: env.GOOGLE_MANAGED_RETAIN_INTERACTIONS === "true",
       platform: {
         geminiApiKey: env.GEMINI_API_KEY ? token("GEMINI_API_KEY") : undefined,
         codexApiKey: env.CODEX_API_KEY ? token("CODEX_API_KEY") : undefined,

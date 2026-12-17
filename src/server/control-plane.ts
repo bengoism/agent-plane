@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { Cause, Context, Deferred, Effect, Exit, Fiber, FiberSet, Layer, Option, Queue, Semaphore } from "effect";
-import { decode, RunContract, type EventBody, type NormalizedRunEvent, type Outcome, type RunConfig,
+import { decode, isHostedHarness, type HostedKind, RunContract, type EventBody, type NormalizedRunEvent, type Outcome, type RunConfig,
   type RunSummary, type Usage } from "../contracts/index.ts";
 import { AuthError, BudgetExceededError, CapacityError, ConflictError, HarnessError, RunTimeoutError, StorageError,
   ForbiddenError, MonthlyBudgetExceededError, ProviderUnavailableError, UnavailableError, ValidationError } from "../errors.ts";
@@ -11,6 +11,7 @@ import { Harness, runHarness, type HarnessLayer, type RunContext, type RunError 
 import { ControlPlaneStore, TraceBlobStore, type CleanupHandle, type ProjectRecord, type Run } from "../storage/index.ts";
 import { TraceBuffer } from "../storage/trace.ts";
 import { capacity, create, hash, validateInput, type Options } from "./config.ts";
+import { GoogleManagedHarnessAdapter, googlePolicy } from "../runner/google-managed-adapter.ts";
 import { AnthropicManagedHarnessAdapter } from "../runner/anthropic-managed-adapter.ts";
 import { open, seal } from "../storage/crypto.ts";
 import type { Environment } from "../contracts/environments.ts";
@@ -26,7 +27,7 @@ interface Job {
   adapter: HarnessLayer;
   apiKey: string;
   secrets: string[];
-  vault?: string;
+  handle?: CleanupHandle;
   hook?: (event: Notification) => void;
   cancelled?: boolean;
   finalizing?: boolean;
@@ -39,7 +40,7 @@ interface Job {
 interface IdleSession {
   projectId: string;
   run: Run;
-  vault?: string;
+  handle?: CleanupHandle;
   continuation: Uint8Array;
   expiry?: Fiber.Fiber<void>;
 }
@@ -76,7 +77,8 @@ function cleanup(store: ControlPlaneStore, adapter: HarnessLayer | undefined, ha
   const close = Effect.gen(function*() {
     const harness = yield* Harness;
     if (!harness.closeSession) return yield* new HarnessError();
-    yield* harness.closeSession(session, vault, interrupt);
+    yield* (handle.google ? harness.closeSession(session, vault, interrupt, handle.google)
+      : harness.closeSession(session, vault, interrupt));
     yield* store.removeHandle(runId, project);
   });
   return (adapter ? Effect.provide(close, adapter) : Effect.fail(new HarnessError())).pipe(
@@ -87,13 +89,15 @@ function cleanup(store: ControlPlaneStore, adapter: HarnessLayer | undefined, ha
 const resolveHarness = Effect.fnUntraced(function*(options: Options, project: ProjectRecord, kind: Run["harness"]) {
   const keys = yield* providerKeys(options.encryptionKey, project);
   const apiKey = kind === "codex" ? keys.codexApiKey ?? options.platform?.codexApiKey
-    : kind === "agy" ? keys.geminiApiKey ?? options.platform?.geminiApiKey
+    : kind === "agy" || kind === "google-managed" ? keys.geminiApiKey ?? options.platform?.geminiApiKey
     : keys.anthropicApiKey ?? options.platform?.anthropicApiKey;
   if (!apiKey) return yield* new ProviderUnavailableError();
   const { managedAgentId: agentId, managedEnvironmentId: environmentId } = keys;
   const adapter = kind === "anthropic-managed"
     ? options.managed ?? (agentId && environmentId ? AnthropicManagedHarnessAdapter.layer({ apiKey, agentId, environmentId }) : undefined)
-    : options.adapters[kind];
+    : kind === "google-managed"
+      ? options.googleManaged ?? GoogleManagedHarnessAdapter.layer({ apiKey, retainInteractions: options.retainGoogleInteractions })
+      : options.adapters[kind];
   if (!adapter) return yield* new ProviderUnavailableError();
   return { apiKey, adapter, secrets: [apiKey, ...Object.values(keys)] };
 });
@@ -151,16 +155,16 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
   let closed = false;
 
   function release(job: Job, interrupt: boolean) {
-    const { run, adapter, vault } = job;
-    if (!run.externalSessionId && !vault) return Effect.void;
-    return cleanup(store, adapter, { runId: run.id, session: run.externalSessionId ?? "", vault }, interrupt, run.project).pipe(Effect.asVoid);
+    const { run, adapter, handle } = job;
+    if (!handle) return Effect.void;
+    return cleanup(store, adapter, handle, interrupt, run.project).pipe(Effect.asVoid);
   }
 
-  const releaseSession = Effect.fnUntraced(function*({ run, vault }: IdleSession) {
-    if (!run.externalSessionId && !vault) return;
+  const releaseSession = Effect.fnUntraced(function*({ run, handle }: IdleSession) {
+    if (!handle) return;
     const [project] = yield* store.projects({ slug: run.project });
     const adapter = project && Option.getOrUndefined(yield* resolveHarness(options, project, run.harness).pipe(Effect.option))?.adapter;
-    yield* cleanup(store, adapter, { runId: run.id, session: run.externalSessionId ?? "", vault }, false, run.project);
+    yield* cleanup(store, adapter, handle, false, run.project);
   }, Effect.catch(() => Effect.logWarning("Managed cleanup pending")));
 
   function expire(session: IdleSession, early = false) {
@@ -182,12 +186,12 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
 
   // Serialize project writes with admission. Never combine an old hosted
   // session or vault with a new account, agent or environment.
-  const saveProject = (project: ProjectRecord, managedChanged: boolean) =>
+  const saveProject = (project: ProjectRecord, managedChanged: HostedKind[]) =>
     admission(project.id)(Effect.gen(function*() {
-      if (managedChanged) {
+      if (managedChanged.length) {
         const [current] = yield* store.projects({ slug: project.slug });
         if (!current || current.revision !== project.revision) return false;
-        const hosted = (job: Job | IdleSession) => job.projectId === project.id && job.run.harness === "anthropic-managed";
+        const hosted = (job: Job | IdleSession) => job.projectId === project.id && isHostedHarness(job.run.harness) && managedChanged.includes(job.run.harness);
         if ([...jobs.values()].some(hosted)) return yield* new ConflictError({ message: "Managed run is active" });
         for (const session of sessions.values()) {
           if (!hosted(session)) continue;
@@ -198,7 +202,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
         // previous PATCH or restart already removed the in-memory job.
         for (const handle of yield* store.handles(project.slug)) {
           const run = yield* store.get(handle.runId, project.slug);
-          if (!run) continue;
+          if (!run || !isHostedHarness(run.harness) || !managedChanged.includes(run.harness)) continue;
           const adapter = Option.getOrUndefined(yield* resolveHarness(options, current, run.harness).pipe(Effect.option))?.adapter;
           if (!(yield* cleanup(store, adapter, handle, run.status !== "completed", run.project))) {
             return yield* new ConflictError({ message: "Managed cleanup pending" });
@@ -274,17 +278,21 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
 
     if (first) yield* store.append(run, { type: "run.started", harness, model, runId, seq: ++run.lastSeq, ts: run.startedAt });
     const prior = harness !== "anthropic-managed" ? base.costUsdNanos : 0;
+    function saveHandle(handle: CleanupHandle) {
+      return store.saveHandle(handle, run.project).pipe(Effect.tap(() => Effect.sync(() => {
+        job.handle = handle;
+        if (handle.session) run.externalSessionId = handle.session;
+      })));
+    }
     const context: RunContext = {
       config: { ...config, budget: {
         ...config.budget, maxUsd: (maxUsdNanos - prior) / 1e9,
         softWarnUsd: Math.max(1, Math.round(softWarnUsd * 1e9) - prior) / 1e9,
       } },
       environment: job.environment, secrets, apiKey: job.apiKey,
-      session: run.externalSessionId ? { id: run.externalSessionId, vault: job.vault, usage: base } : undefined,
-      onVault: vault => store.saveHandle({ runId, session: "", vault }, run.project).pipe(
-        Effect.tap(() => Effect.sync(() => { job.vault = vault; }))),
-      onSession: (id, vault) => store.saveHandle({ runId, session: id, vault }, run.project).pipe(
-        Effect.tap(() => Effect.sync(() => { run.externalSessionId = id; job.vault = vault; }))),
+      session: job.handle ? { ...job.handle, id: job.handle.session, usage: base } : undefined,
+      onVault: vault => saveHandle({ runId, session: "", vault }),
+      onSession: (session, vault, google) => saveHandle({ runId, session, vault, google }),
       trace(raw) { job.trace.append(raw, secrets); },
     };
     const turn = runHarness(context, observe).pipe(
@@ -313,7 +321,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     if (job.cancelled) outcome = "cancelled";
     if (run.usage.costUsdNanos >= maxUsdNanos) outcome = "budget.exceeded";
     run.durationMs += Math.round(performance.now() - start);
-    const managedClosed = !!(job.vault || run.externalSessionId) && outcome !== "completed";
+    const managedClosed = !!job.handle && outcome !== "completed";
     if (managedClosed) yield* release(job, true);
     const saved = yield* Effect.isSuccess(Effect.gen(function*() {
       const previous = first ? undefined : yield* blobs.get(run.traceBlobKey);
@@ -351,7 +359,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     if (run.status === "budget_exceeded") notify("budget.exceeded");
     notify(run.status === "failed" ? "run.failed" : "run.completed");
     if (continuation && !closed) {
-      yield* remember({ projectId: job.projectId, run, vault: job.vault, continuation });
+      yield* remember({ projectId: job.projectId, run, handle: job.handle, continuation });
     } else if (!managedClosed) yield* release(job, false);
   });
 
@@ -415,6 +423,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     return yield* admission(project.id)(Effect.gen(function*() {
       const current = yield* recheck(project, token);
       const environment = yield* requireEnvironment(current.defaultProfile, options.runnerAvailable, current.slug);
+      if (harness === "google-managed") yield* googlePolicy(environment.allowShell, mcpServers);
       const maxUsdNanos = yield* limit(current, harness, Math.round(input.budget.maxUsd * 1e9));
       const maxUsd = maxUsdNanos / 1e9;
       const budget = { ...input.budget, maxUsd, softWarnUsd: Math.min(input.budget.softWarnUsd, maxUsd) };
@@ -442,7 +451,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     if (!session || session.projectId !== project.id || closed) {
       return yield* new ConflictError({ message: "No resumable session" });
     }
-    const { run, vault } = session;
+    const { run, handle } = session;
     const raw = yield* open(options.encryptionKey, id, "continuation", session.continuation);
     const config = yield* decode(RunContract, JSON.parse(raw));
     if (config.containerProfile !== project.defaultProfile ||
@@ -453,6 +462,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     yield* admission(project.id)(Effect.gen(function*() {
       const current = yield* recheck(project, token);
       const environment = yield* requireEnvironment(current.defaultProfile, options.runnerAvailable, current.slug);
+      if (run.harness === "google-managed") yield* googlePolicy(environment.allowShell, config.mcpServers, config.allowShell);
       const max = yield* limit(current, run.harness, run.maxUsdNanos, run.usage.costUsdNanos);
       if (sessions.get(id) !== session || closed) return yield* new ConflictError({ message: "No resumable session" });
       const next: Run = { ...run, maxUsdNanos: max, lastSeq: run.lastSeq + 1,
@@ -462,9 +472,9 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
       delete next.finalText;
       const nextConfig = { ...config, allowShell: environment.allowShell, budget: { ...config.budget, maxUsd: max / 1e9,
         softWarnUsd: Math.min(config.budget.softWarnUsd, max / 1e9) },
-        prompt: run.harness !== "anthropic-managed"
+        prompt: !isHostedHarness(run.harness)
           ? config.prompt + "\n\nAssistant:\n" + (run.finalText ?? "") + "\n\nUser:\n" + text : text };
-      const job: Job = { ...ready, config: nextConfig, run: next, projectId: project.id, environment, vault, trace: new TraceBuffer() };
+      const job: Job = { ...ready, config: nextConfig, run: next, projectId: project.id, environment, handle, trace: new TraceBuffer() };
       // Keep the idle session resumable until the reservation is durable.
       yield* launch(job, Effect.gen(function*() {
         yield* store.append(next, { type: "run.started", harness: run.harness, model: run.model,

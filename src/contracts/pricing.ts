@@ -1,5 +1,8 @@
 import type { Tokens } from "./index.ts";
 
+export const googleManagedModels = ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"] as const;
+export const isGoogleManagedModel = (model: string) => googleManagedModels.some(id => id === model);
+
 // Exact CLI ids reported by agy models with the Gemini API provider.
 export const agyModels = [
   "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
@@ -29,11 +32,11 @@ export function priceUsdNanos(model: string, tokens: Tokens, tierInputTokens = t
       rates = [1000, 100, 1250, 5000];
       break;
     default:
-      if (!isAgyModel(model)) throw new Error("Unknown model");
+      if (!isAgyModel(model) && !isGoogleManagedModel(model)) throw new Error("Unknown model");
       // Gemini 4 supports implicit caching only.
       if (writes) throw new Error("Invalid token counts");
-      rates = model.startsWith("gemini-4-hydrogen-") ? [1500, 75, 0, 7500]
-        : model.startsWith("gemini-4-neon-") ? [3000, 150, 0, 15000] : [4000, 200, 0, 20000];
+      rates = model.startsWith("gemini-4-hydrogen") ? [1500, 75, 0, 7500]
+        : model.startsWith("gemini-4-neon") ? [3000, 150, 0, 15000] : [4000, 200, 0, 20000];
   }
   const total = (input - cached - writes) * rates[0] + cached * rates[1] + writes * rates[2] + output * rates[3];
   if (!Number.isSafeInteger(total)) throw new Error("Cost overflow");

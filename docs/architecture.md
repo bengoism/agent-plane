@@ -23,7 +23,7 @@ Each turn gets a scoped `Harness` implementation.
 | [TraceBlobStore](../src/storage/index.ts) | `LocalStoreLayer` → local gzip files | `R2BlobStoreLayer` → private bucket |
 | [WebhookDispatcher](../src/server/dispatcher.ts) | `NodeWebhooks` | `workerWebhooks` → isolated Node relay |
 | [Harness](../src/runner/harness.ts) for Codex, Antigravity CLI and Claude SDK | [Node registry](../src/runner/registry.ts) | `CloudflareContainerHarnessLayer` → Node registry in a fresh container |
-| Harness for Managed Agents | `AnthropicManagedHarnessAdapter.layer` → hosted API | Same adapter and API |
+| Hosted agents | `AnthropicManagedHarnessAdapter.layer` or `GoogleManagedHarnessAdapter.layer` → hosted API | Same adapter and API |
 
 The router uses Web Fetch requests and responses. The core also uses Node
 APIs such as crypto and zlib. The Worker enables `nodejs_compat` and keeps
@@ -102,11 +102,11 @@ each run. Only Codex, Antigravity CLI and Claude SDK accept additional MCP heade
 
 - Set `providerKeys.geminiApiKey`, `providerKeys.codexApiKey` or `providerKeys.anthropicApiKey` for BYOK.
   Optional platform defaults are `GEMINI_API_KEY`, `CODEX_API_KEY` and `ANTHROPIC_API_KEY`.
-  Managed Agents also need `managedAgentId` and `managedEnvironmentId` inside
+  Anthropic Managed Agents also need `managedAgentId` and `managedEnvironmentId` inside
   `providerKeys` and a compatible preconfigured agent. Missing credentials
   return 422. PATCH merges provider fields. Use `null` to clear individual
-  fields, the webhook URL or the monthly budget. Changing Anthropic keys,
-  agents or environments closes idle hosted sessions under their original
+  fields, the webhook URL or the monthly budget. Changing Gemini or Anthropic keys,
+  agents or environments closes affected idle hosted sessions under their original
   identity. An active managed run or pending cleanup returns 409.
 - Project settings take effect without redeployment. Suspension rejects new
   runs and follow-ups with 403. Each turn counts toward its starting UTC
@@ -177,6 +177,7 @@ letters, digits, underscores or hyphens. Admin lists can also filter by
 | `agy` | `gemini-4-neon-low`, `gemini-4-neon-medium`, `gemini-4-neon-high`, `gemini-4-neon-xhigh` |
 | `agy` | `gemini-4-carbon-low`, `gemini-4-carbon-medium`, `gemini-4-carbon-high` |
 | `claude-sdk` | `claude-opus-5-5`, `claude-sonnet-5-5` |
+| `google-managed` | `gemini-4-hydrogen` (default), `gemini-4-neon`, `gemini-4-carbon` |
 | `anthropic-managed` | `claude-opus-5-5` with a whole-cent ceiling |
 
 In the [event stream](../src/contracts/stream.ts), a `parentCallId` links
@@ -216,6 +217,29 @@ in the run totals. Use cumulative `usage` events for budget tracking.
    a fresh timeout. The USD ceiling and event sequence span all turns.
    Reopen SSE after submitting a follow-up.
 
+### Google managed runs
+
+Apply PostgreSQL migration 0007 before using `google-managed`. Configure a
+Gemini key and select the harness in Run Inspector on a shell-enabled project.
+The API also accepts shell-disabled runs with at least one approved MCP server.
+Use lowercase names matching `^[a-z0-9_-]+$`, Streamable HTTP over HTTPS and
+a bearer token. Empty tool lists, SSE transport and extra headers return 422.
+Changing shell policy requires a fresh run.
+
+The [adapter](../src/runner/google-managed-adapter.ts) calls
+[Antigravity](https://aistudio.google.com/docs/antigravity-agent) directly
+from the coordinator. It uses the project environment for shell and network
+policy. Google supplies its own sandbox, image and compute resources. Each
+follow-up sends the new prompt, previous interaction ID, environment ID,
+network rules, tools and system instruction. The inspector shows the current
+interaction and the environment while its cleanup handle exists.
+
+The SSE reader resumes a dropped stream by interaction ID. It commits each
+step index once, buffers up to 256 Ki characters of text and summaries for
+masking, and fails closed on frames over 1 Mi characters. Traces contain
+normalized events without raw provider headers, signatures or tool payloads.
+See [Google data handling](../SECURITY.md#google-managed-agents).
+
 ### Recovery and traces
 
 Use **one coordinator per database**. Admission gates, active fibers, expiry
@@ -249,7 +273,7 @@ Antigravity CLI reads proxy URLs from the turn's private
 `.gemini/config/mcp_config.json` and gets one user message on stdin.
 Claude SDK receives its proxy URLs at initialization. Treat those URLs as
 credentials. The runner revokes proxy access before stopping the harness.
-Managed Agents instead receive MCP bearer tokens through a hosted vault.
+Hosted agents receive MCP bearer tokens through an Anthropic vault or temporary Google credentials.
 See the [security model](../SECURITY.md) for provider keys and trust boundaries.
 
 ## Cloudflare deployment
@@ -259,6 +283,7 @@ Worker → ControlCoordinator (one Durable Object, shared Fetch router)
   ├─ Hyperdrive → Postgres (RLS, run snapshots + ordered events)
   ├─ R2 → project/run/raw.ndjson.gz
   ├─ Anthropic Managed Agents API
+  ├─ Gemini Interactions API
   ├─ Signed webhook → isolated Node relay → validated HTTPS address
   └─ authenticated POST + NDJSON ↔ per-turn Container → Codex, Antigravity CLI or Claude SDK
                                       └─ loopback proxy → configured MCP
@@ -322,6 +347,7 @@ Follow the [Docker Compose guide](self-host.md) for a single-host setup.
   ├─ DiskBlobStoreLayer → traces volume
   ├─ NodeWebhooks → validated HTTPS address
   ├─ Anthropic Managed Agents API
+  ├─ Gemini Interactions API
   └─ HttpContainerHarnessLayer → RUNNER_ENVIRONMENTS[project.defaultProfile]
 ```
 
