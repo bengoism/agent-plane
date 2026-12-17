@@ -50,7 +50,16 @@ retry. If creation fails before Google returns resource IDs, check the
 provider console for orphaned resources. Never delete unidentified resources
 on a shared account.
 
-The Gemini key stays in the coordinator. Google's stored interactions can
+Keep the managed platform key in a separate Google Cloud project from
+`agy` and other tenants’ BYOK accounts. A shell-enabled CLI can read its
+own key and access resources belonging to its entire Google project.
+Use `GOOGLE_MANAGED_API_KEY` for the coordinator and `GEMINI_API_KEY` for
+the CLI. The service rejects identical platform keys but cannot detect
+distinct keys belonging to the same Google project. Use a separate Google
+project per trust boundary, including for `providerKeys.geminiApiKey` which
+both harnesses can use within that tenant.
+
+The managed platform key stays in the coordinator. Google's stored interactions can
 return inline MCP headers in clear text. The adapter rejects extra headers,
 creates a random [credential](https://aistudio.google.com/docs/agent-credentials)
 for each bearer token and sends only the reference in tools. Clients cannot

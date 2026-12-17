@@ -220,7 +220,10 @@ in the run totals. Use cumulative `usage` events for budget tracking.
 ### Google managed runs
 
 Apply PostgreSQL migration 0007 before using `google-managed`. Configure a
-Gemini key and select the harness in Run Inspector on a shell-enabled project.
+project-specific `providerKeys.geminiApiKey` or a dedicated platform
+`GOOGLE_MANAGED_API_KEY` from a separate Google Cloud project. Only a
+coordinator without an `agy` adapter can fall back to `GEMINI_API_KEY`.
+Select the harness in Run Inspector on a shell-enabled project.
 The API also accepts shell-disabled runs with at least one approved MCP server.
 Use lowercase names matching `^[a-z0-9_-]+$`, Streamable HTTP over HTTPS and
 a bearer token. Empty tool lists, SSE transport and extra headers return 422.

@@ -44,6 +44,28 @@ interface Options {
 
 const failure = () => new HarnessError();
 const valid = S.is(resourceId);
+const snapshot = S.Struct({ environment_id: resourceId });
+
+const readerFor = (response: Response) => Effect.acquireRelease(
+  Effect.try({ try: () => response.body!.getReader(), catch: failure }),
+  reader => Effect.tryPromise({ try: () => reader.cancel(), catch: failure }).pipe(Effect.timeout(1000), Effect.ignore));
+
+const recoverEnvironment = Effect.fnUntraced(function*(response: Response) {
+  const reader = yield* readerFor(response);
+  const decoder = new TextDecoder();
+  let raw = "";
+  while (true) {
+    const part = yield* Effect.tryPromise({ try: () => reader.read(), catch: failure });
+    if (part.done) break;
+    if (raw.length + part.value.length > 1024 * 1024) return yield* failure();
+    raw += decoder.decode(part.value, { stream: true });
+  }
+  return yield* Effect.try({
+    try: () => S.decodeUnknownSync(snapshot)(JSON.parse(raw + decoder.decode())).environment_id,
+    catch: failure,
+  });
+});
+
 export class GoogleManagedHarnessAdapter implements HarnessAdapter {
   readonly kind = "google-managed";
   private options: Options;
@@ -59,7 +81,7 @@ export class GoogleManagedHarnessAdapter implements HarnessAdapter {
         method, signal, redirect: "manual", body: JSON.stringify(body),
         headers: { "x-goog-api-key": this.options.apiKey, "content-type": "application/json" },
       });
-      if (!response.ok || cleanup || path === "credentials") await response.body?.cancel();
+      if (!response.ok || method === "DELETE" || path === "credentials") await response.body?.cancel();
       if (!response.ok && !(cleanup && response.status === 404)) throw failure();
       return response;
     },
@@ -71,13 +93,25 @@ export class GoogleManagedHarnessAdapter implements HarnessAdapter {
     const { environmentId, interactionIds = [], credentialIds = [] } = google ?? {};
     const interactions = [...new Set([...interactionIds, ...(session ? [session] : [])])].reverse();
     if ((environmentId && !valid(environmentId)) || ![...interactions, ...credentialIds].every(valid)) return yield* failure();
-    const clean = (method: string, path: string) => Effect.isSuccess(
-      this.request(method, path, undefined, true).pipe(Effect.timeout(5000)));
-    const cancelled = !session || !interrupt || (yield* clean("POST", "interactions/" + session + "/cancel"));
-    const removed = !environmentId || (yield* clean("DELETE", "environments/" + environmentId));
+    const remove = (path: string) => Effect.isSuccess(this.request("DELETE", path, undefined, true).pipe(
+      Effect.flatMap(r => r.status === 404 && path.startsWith("credentials/") &&
+        (google?.credentialSetupUntil ?? 0) > Date.now() ? Effect.fail(failure()) : Effect.void),
+      Effect.timeout(5000)));
+    let sandbox = environmentId;
+    const interaction = "interactions/" + session;
+    const lookup = (cancel: boolean) => Effect.scoped(Effect.gen({ self: this }, function*() {
+      const response = yield* this.request(cancel ? "POST" : "GET", interaction + (cancel ? "/cancel" : ""), undefined, true);
+      if (response.status === 404) return;
+      if (!sandbox) sandbox = yield* recoverEnvironment(response).pipe(Effect.orElseSucceed(() => undefined));
+      else yield* Effect.tryPromise({ try: () => response.body?.cancel() ?? Promise.resolve(), catch: failure });
+    })).pipe(Effect.timeout(5000), Effect.isSuccess);
+    const cancelled = !session || !interrupt || (yield* lookup(true));
+    if (session && !sandbox) yield* lookup(false);
+    const removed = sandbox ? yield* remove("environments/" + sandbox) : !session;
     const paths = credentialIds.map(id => "credentials/" + id);
-    if (!this.options.retainInteractions) paths.push(...interactions.map(id => "interactions/" + id));
-    const results = yield* Effect.forEach(paths, path => clean("DELETE", path), { concurrency: 4 });
+    // Keep the lookup source while the sandbox is unresolved or deletion is pending.
+    if (removed && !this.options.retainInteractions) paths.push(...interactions.map(id => "interactions/" + id));
+    const results = yield* Effect.forEach(paths, remove, { concurrency: 4 });
     if (!cancelled || !removed || results.includes(false)) return yield* failure();
   });
 
@@ -133,48 +167,64 @@ export class GoogleManagedHarnessAdapter implements HarnessAdapter {
     const request = this.request;
     const persist = () => ctx.onSession ? ctx.onSession(session, undefined, google).pipe(
       Effect.tap(() => Effect.sync(() => { registered = true; })), Effect.uninterruptible) : Effect.void;
+    const open = Effect.fnUntraced(function*(reconnect: boolean) {
+      const response = yield* (reconnect ? request("GET", "interactions/" + session + "?stream=true")
+        : request("POST", "interactions", body));
+      const reader = yield* readerFor(response);
+      const feed = googleFrames();
+      let frames = feed(new Uint8Array());
+      const next = Effect.fnUntraced(function*() {
+        while (true) {
+          const event = frames.next();
+          if (!event.done) return event.value;
+          const part = yield* Effect.tryPromise({ try: () => reader.read(), catch: failure });
+          if (part.done) return yield* failure();
+          frames = feed(part.value);
+        }
+      });
+      if (!reconnect) {
+        const first = yield* next();
+        const info = first.interaction;
+        if (first.type !== "interaction.created" || !info) return yield* failure();
+        session = info.id;
+        registered = false;
+        google = { credentialIds, environmentId: info.environment_id ?? previous?.environmentId,
+          interactionIds: [...google.interactionIds, session] };
+        yield* persist();
+      }
+      return next;
+    });
     const read = Effect.fnUntraced(function*() {
       const reconnect = !!session;
       if (reconnect) send({ type: "status", state: "retrying" });
-      const response = reconnect ? request("GET", "interactions/" + session + "?stream=true")
-        : request("POST", "interactions", body);
-      const reader = yield* Effect.acquireRelease(response.pipe(Effect.map(r => r.body!.getReader())),
-        r => Effect.tryPromise({ try: () => r.cancel(), catch: failure }).pipe(Effect.ignore), { interruptible: true });
-      const feed = googleFrames(), step = steps.connect();
+      // Defer external interruption until the first frame has transferred ownership.
+      // An independent timeout still bounds a provider that never responds.
+      const next = yield* (reconnect ? open(true) : open(false).pipe(
+        Effect.timeout(30000), Effect.catchTag("TimeoutError", () => Effect.fail(failure())), Effect.uninterruptible));
+      if (!reconnect) send({ type: "status", state: "running" });
+      const step = steps.connect();
       while (true) {
-        const part = yield* Effect.tryPromise({ try: () => reader.read(), catch: failure });
-        if (part.done) return yield* failure();
-        for (const event of feed(part.value)) {
-          const info = event.interaction;
-          if (event.type === "error") return "failed" as const;
-          if (event.type === "interaction.created") {
-            if (!info || (session && session !== info.id)) throw failure();
-            if (!session) {
-              session = info.id;
-              registered = false;
-              google = { credentialIds, environmentId: info.environment_id ?? previous?.environmentId,
-                interactionIds: [...google.interactionIds, session] };
-              yield* persist();
-              send({ type: "status", state: "running" });
-            }
-            continue;
-          }
-          if (!session) throw failure();
-          if (event.type === "interaction.completed") {
-            if (info?.id !== session) throw failure();
-            if (info.environment_id && !google.environmentId) {
-              google = { ...google, environmentId: info.environment_id };
-              registered = false;
-              yield* persist();
-            }
-            const exceeded = info.usage && meter(info.usage);
-            steps.finish();
-            if (exceeded || info.status === "incomplete") return "budget.exceeded" as const;
-            if (info.status === "cancelled") return "cancelled" as const;
-            return info.status === "completed" && google.environmentId && info.usage ? "completed" as const : "failed" as const;
-          }
-          if (step(event) && event.usage && meter(event.usage)) return "budget.exceeded" as const;
+        const event = yield* next();
+        const info = event.interaction;
+        if (event.type === "error") return "failed" as const;
+        if (event.type === "interaction.created") {
+          if (info?.id !== session) throw failure();
+          continue;
         }
+        if (event.type === "interaction.completed") {
+          if (info?.id !== session) throw failure();
+          if (info.environment_id && !google.environmentId) {
+            google = { ...google, environmentId: info.environment_id };
+            registered = false;
+            yield* persist();
+          }
+          const exceeded = info.usage && meter(info.usage);
+          steps.finish();
+          if (exceeded || info.status === "incomplete") return "budget.exceeded" as const;
+          if (info.status === "cancelled") return "cancelled" as const;
+          return info.status === "completed" && google.environmentId && info.usage ? "completed" as const : "failed" as const;
+        }
+        if (step(event) && event.usage && meter(event.usage)) return "budget.exceeded" as const;
       }
     });
     const work = Effect.gen(function*() {
@@ -182,9 +232,12 @@ export class GoogleManagedHarnessAdapter implements HarnessAdapter {
       if (!limit) return "budget.exceeded" as const;
       if (!previous && credentialIds.length) {
         // Write the random IDs before the first POST so partial setup is recoverable.
+        // A 404 during ambiguous provisioning must not clear a still-live handle.
+        google = { ...google, credentialSetupUntil: Date.now() + 60000 + 10000 * credentialIds.length };
         yield* persist();
         for (const [i, server] of mcpServers.entries()) {
-          yield* request("POST", "credentials", { id: credentialIds[i], type: "bearer_token", token: server.bearerToken });
+          yield* request("POST", "credentials", { id: credentialIds[i], type: "bearer_token", token: server.bearerToken })
+            .pipe(Effect.timeout(10000), Effect.mapError(failure), Effect.uninterruptible);
         }
       }
       // Never replay the non-idempotent create. Only resume a known interaction.

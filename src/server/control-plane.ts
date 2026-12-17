@@ -10,7 +10,7 @@ import { mask, maskKnownSecrets, redact } from "../runner/redact.ts";
 import { Harness, runHarness, type HarnessLayer, type RunContext, type RunError } from "../runner/harness.ts";
 import { ControlPlaneStore, TraceBlobStore, type CleanupHandle, type ProjectRecord, type Run } from "../storage/index.ts";
 import { TraceBuffer } from "../storage/trace.ts";
-import { capacity, create, hash, validateInput, type Options } from "./config.ts";
+import { capacity, decodeCreate, hash, validateInput, type Options } from "./config.ts";
 import { GoogleManagedHarnessAdapter, googlePolicy } from "../runner/google-managed-adapter.ts";
 import { AnthropicManagedHarnessAdapter } from "../runner/anthropic-managed-adapter.ts";
 import { open, seal } from "../storage/crypto.ts";
@@ -88,10 +88,16 @@ function cleanup(store: ControlPlaneStore, adapter: HarnessLayer | undefined, ha
 
 const resolveHarness = Effect.fnUntraced(function*(options: Options, project: ProjectRecord, kind: Run["harness"]) {
   const keys = yield* providerKeys(options.encryptionKey, project);
+  // Never put hosted resources in the same platform account as a runner key.
+  // A shell-enabled CLI can read its own process environment.
+  const platform = options.platform;
+  const managedKey = platform?.googleManagedApiKey ?? (!options.adapters.agy ? platform?.geminiApiKey : undefined);
   const apiKey = kind === "codex" ? keys.codexApiKey ?? options.platform?.codexApiKey
-    : kind === "agy" || kind === "google-managed" ? keys.geminiApiKey ?? options.platform?.geminiApiKey
+    : kind === "google-managed" ? keys.geminiApiKey ?? managedKey
+    : kind === "agy" ? keys.geminiApiKey ?? platform?.geminiApiKey
     : keys.anthropicApiKey ?? options.platform?.anthropicApiKey;
-  if (!apiKey) return yield* new ProviderUnavailableError();
+  if (!apiKey || (kind === "google-managed" && options.adapters.agy && apiKey === platform?.geminiApiKey) ||
+      (kind === "agy" && apiKey === platform?.googleManagedApiKey)) return yield* new ProviderUnavailableError();
   const { managedAgentId: agentId, managedEnvironmentId: environmentId } = keys;
   const adapter = kind === "anthropic-managed"
     ? options.managed ?? (agentId && environmentId ? AnthropicManagedHarnessAdapter.layer({ apiKey, agentId, environmentId }) : undefined)
@@ -408,7 +414,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
   });
 
   const start = Effect.fnUntraced(function*(project: ProjectRecord, token: string, body: unknown) {
-    const input = yield* decode(create, body);
+    const input = yield* decodeCreate(body);
     const { harness, model, mcpServers, prompt, evalGroupId } = input;
     if (project.status === "suspended") return yield* new ForbiddenError();
     if (project.monthlyBudgetNanos !== null && project.monthSpendNanos >= project.monthlyBudgetNanos) {

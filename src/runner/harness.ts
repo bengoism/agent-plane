@@ -9,6 +9,7 @@ export interface GoogleSession {
   environmentId?: string;
   interactionIds: readonly string[];
   credentialIds: readonly string[];
+  credentialSetupUntil?: number;
 }
 
 export interface RunContext {

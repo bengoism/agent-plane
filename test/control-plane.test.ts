@@ -706,7 +706,7 @@ test("Google rejects unsafe tools and provider resource injection before admissi
   const { options, call, beta, store } = await setup(t);
   options.platform!.geminiApiKey = randomUUID();
   const server = { name: "test", url: "https://example.test/mcp", bearerToken: randomUUID() };
-  for (const mcpServers of [[], [{ ...server, name: "Name" }], [{ ...server, transport: "sse" }],
+  for (const mcpServers of [[], [{ ...server, name: "invalid.name" }], [{ ...server, name: "Name" }], [{ ...server, transport: "sse" }],
     [{ ...server, headers: { "X-Test": "synthetic" } }]]) {
     assert.equal((await call("/v1/runs", beta, { ...google, mcpServers })).status, 422);
   }
@@ -764,4 +764,23 @@ test("Google follow-ups reuse the environment, charge per turn and recover all I
   assert.deepEqual(calls.slice(-4), ["interactions/i2/cancel", "environments/sandbox", "interactions/i2", "interactions/i1"]);
   assert.deepEqual(await Effect.runPromise(f.store.handles()), []);
   assert.equal((await rotate()).status, 200);
+});
+
+test("platform Google managed accounts are isolated from shell-enabled CLI keys", async t => {
+  const f = await setup(t);
+  const cli = randomUUID(), hosted = randomUUID();
+  f.options.adapters.agy = Layer.succeed(Harness, { kind: "agy", run: execute });
+  f.options.platform!.geminiApiKey = cli;
+  const seen: string[] = [];
+  f.options.googleManaged = Layer.succeed(Harness, { kind: "google-managed", run(ctx, emit) {
+    seen.push(ctx.apiKey!);
+    return execute(ctx, emit);
+  } });
+  for (const value of [undefined, cli]) {
+    f.options.platform!.googleManagedApiKey = value;
+    assert.equal((await f.call("/v1/runs", f.alpha, google)).status, 422);
+  }
+  f.options.platform!.googleManagedApiKey = hosted;
+  await f.events(await f.start(google));
+  assert.deepEqual(seen, [hosted]);
 });

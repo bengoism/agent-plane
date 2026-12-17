@@ -147,3 +147,41 @@ test("partial provisioning and invalid data fail closed, retention skips only in
   await assert.rejects(Effect.runPromise(adapter.closeSession("../escape")));
   assert.throws(() => [...googleFrames()(new Uint8Array(1024 * 1024 + 1))]);
 });
+
+test("an early cancel waits for credential or interaction ownership before deleting resources", async () => {
+  for (const phase of ["credentials", "interactions"]) {
+    const controller = new AbortController();
+    const calls: string[] = [];
+    const { result } = await run(async (url, init) => {
+      const path = String(url).split("v1beta/")[1]!;
+      if (path === phase) {
+        controller.abort();
+        await Effect.runPromise(Effect.sleep(50));
+        assert(!init?.signal?.aborted);
+        calls.push("created");
+        return phase === "credentials" ? Response.json({}) :
+          new Response(frame("interaction.created", { interaction: { id: "turn" } }));
+      }
+      calls.push(path.split("/").length === 2 ? path.split("/")[0]! : path);
+      return Response.json({ environment_id: "sandbox" });
+    }, { signal: controller.signal, config: phase === "credentials" ?
+      { ...config, mcpServers: [mcp, { ...mcp, name: "second" }] } : config });
+    assert.equal(result.outcome, "cancelled");
+    assert.deepEqual(calls, phase === "credentials" ? ["created", "credentials", "credentials"] :
+      ["created", "interactions/turn/cancel", "environments", "interactions"]);
+  }
+});
+
+test("ambiguous creates and unresolved environments stay pending for recovery", async () => {
+  const calls: string[] = [];
+  const adapter = new GoogleManagedHarnessAdapter({ apiKey, fetch: async (target, init) => {
+    calls.push(init!.method + " " + String(target).split("v1beta/")[1]);
+    return new Response(null, { status: 404 });
+  } });
+  const google = { credentialIds: ["temp"], interactionIds: [], credentialSetupUntil: Date.now() + 60000 };
+  await assert.rejects(Effect.runPromise(adapter.closeSession("", undefined, true, google)));
+  await Effect.runPromise(adapter.closeSession("", undefined, true, { ...google, credentialSetupUntil: 1 }));
+  await assert.rejects(Effect.runPromise(adapter.closeSession("turn", undefined, true)));
+  assert.deepEqual(calls, ["DELETE credentials/temp", "DELETE credentials/temp", "POST interactions/turn/cancel",
+    "GET interactions/turn"]);
+});

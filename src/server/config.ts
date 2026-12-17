@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { Effect, Schema as S } from "effect";
-import { ProvisionError, ValidationError } from "../errors.ts";
+import { GooglePolicyError, ProvisionError, ValidationError } from "../errors.ts";
 import { profileSlug, type Environment } from "../contracts/environments.ts";
 import { agyModels, googleManagedModels } from "../contracts/pricing.ts";
-import { label, RunContract, type RunnerKind } from "../contracts/index.ts";
+import { decode, label, RunContract, type RunnerKind } from "../contracts/index.ts";
 import type { HarnessLayer } from "../runner/harness.ts";
 import type { Keyring } from "../storage/crypto.ts";
 import type { ProjectRecord } from "../storage/index.ts";
@@ -29,7 +29,7 @@ export function capacity(env: LimitEnv) {
 export interface Options {
   limits?: ReturnType<typeof capacity>;
   encryptionKey: Keyring;
-  platform?: { codexApiKey?: string; anthropicApiKey?: string; geminiApiKey?: string };
+  platform?: { codexApiKey?: string; anthropicApiKey?: string; geminiApiKey?: string; googleManagedApiKey?: string };
   adapters: Partial<Record<RunnerKind, HarnessLayer>>;
   runnerAvailable?: (value: Environment) => boolean;
   managed?: HarnessLayer;
@@ -72,6 +72,14 @@ export const create = S.Struct({
     v.mcpServers.every(s => !Object.keys(s.headers ?? {}).length))),
   S.makeFilter(v => v.mcpServers.every(s => Object.keys(s.headers ?? {}).length <= 8)),
 );
+
+const googleServers = S.is(S.Struct({
+  harness: S.Literal("google-managed"), mcpServers: S.Array(S.Struct({ name: S.String })),
+}));
+export const decodeCreate = (body: unknown) =>
+  googleServers(body) && body.mcpServers.some(s => !/^[a-z0-9_-]{1,80}$/.test(s.name))
+    ? Effect.fail(new GooglePolicyError({ message: "Google requires lowercase MCP names and Streamable HTTP over HTTPS" }))
+    : decode(create, body);
 
 export const validateInput = Effect.fnUntraced(function*(input: typeof create.Type, project: ProjectRecord, allowLocal = false) {
   if ((input.profile && input.profile !== project.defaultProfile) || (!allowLocal &&
