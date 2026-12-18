@@ -1,3 +1,4 @@
+import { sseFrames } from "./sse-frames.ts";
 import { Schema as S } from "effect";
 import type { EventBody } from "../contracts/index.ts";
 import { addUsage, emptyUsage } from "../contracts/usage.ts";
@@ -28,37 +29,11 @@ const summary = S.Struct({ type: S.Literal("thought_summary"), content: text });
 const path = S.Struct({ path: S.String });
 const known = new Set(["interaction.created", "interaction.completed", "step.start", "step.delta", "step.stop", "error"]);
 
-// Bound incomplete lines as well as multi-line events, including ignored fields.
-// Never pass raw provider frames (signatures, headers, binary deltas) to trace.
 export function googleFrames() {
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  let line = "", name = "", data = "", size = 0;
-  return function* feed(chunk: Uint8Array) {
-    for (let offset = 0; offset < chunk.length; offset += 16384) {
-      const part = decoder.decode(chunk.subarray(offset, offset + 16384), { stream: true });
-      let start = 0;
-      while (start < part.length) {
-        const end = part.indexOf("\n", start);
-        const segment = part.slice(start, end < 0 ? undefined : end);
-        if ((size += segment.length + 1) > 1024 * 1024) throw new HarnessError();
-        line += segment;
-        if (end < 0) break;
-        start = end + 1;
-        if (line.endsWith("\r")) line = line.slice(0, -1);
-        if (!line) {
-          if (data && data.trim() !== "[DONE]" && (!name || known.has(name))) {
-            const raw: unknown = JSON.parse(data);
-            const type = S.decodeUnknownSync(header)(raw).event_type ?? name;
-            if (known.has(type)) yield { type, ...S.decodeUnknownSync(frame)(raw) };
-          }
-          data = name = "";
-          size = 0;
-        } else if (line.startsWith("event:")) name = line.slice(6).trim();
-        else if (line.startsWith("data:")) data += line.slice(5) + "\n";
-        line = "";
-      }
-    }
-  };
+  return sseFrames(known, (raw, name) => {
+    const type = S.decodeUnknownSync(header)(raw).event_type ?? name;
+    if (known.has(type)) return { type, ...S.decodeUnknownSync(frame)(raw) };
+  });
 }
 
 export function googleUsage(model: string, raw: typeof counters.Type) {

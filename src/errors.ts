@@ -7,6 +7,12 @@ export class ValidationError extends Data.TaggedError("ValidationError")<{
   message: "Invalid request" | "Invalid JSON" | "Invalid filter" | "Invalid event cursor"
     | "Environment unavailable" | "Invalid eval group" | "Unconfigured MCP URL" | "Webhook signing unavailable";
 }> {}
+export class OpenAIPolicyError extends Data.TaggedError("OpenAIPolicyError")<{
+  message: "OpenAI requires a new run after shell changes"
+    | "OpenAI shell requires unrestricted egress"
+    | "OpenAI requires HTTPS Streamable HTTP MCP without extra headers";
+}> {}
+
 export class GooglePolicyError extends Data.TaggedError("GooglePolicyError")<{
   message: "Google requires shell access or at least one MCP server"
     | "Google requires lowercase MCP names and Streamable HTTP over HTTPS"

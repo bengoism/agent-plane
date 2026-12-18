@@ -1,5 +1,6 @@
 import type { Tokens } from "./index.ts";
 
+export const openAIManagedModels = ["gpt-6.3-astra"] as const;
 export const googleManagedModels = ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"] as const;
 export const isGoogleManagedModel = (model: string) => googleManagedModels.some(id => id === model);
 

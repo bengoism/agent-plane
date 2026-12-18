@@ -38,6 +38,7 @@ export async function database() {
   await db.exec(await readFile("migrations/0005_environment_shell.sql", "utf8"));
   await db.exec(await readFile("migrations/0006_agy_harness.sql", "utf8"));
   await db.exec(await readFile("migrations/0007_google_managed_harness.sql", "utf8"));
+  await db.exec(await readFile("migrations/0008_openai_managed_harness.sql", "utf8"));
   await db.exec("SET SESSION AUTHORIZATION backend");
   const transact: Transaction = work => Effect.tryPromise({
     try: () => db.transaction(tx => work(async (sql, params) => (await tx.query<Record<string, unknown>>(sql, params)).rows)),
@@ -67,6 +68,13 @@ test("Postgres directory, atomic cursor, usage, eval, cleanup and RLS under a no
     assert.equal((yield* store.list({ evalGroupId: "ab" })).length, 3);
     assert.equal((yield* store.list({ project: "' OR true --" })).length, 0);
     assert.equal(yield* store.get(id, "b"), undefined);
+    const oid = crypto.randomUUID();
+    yield* store.create({ ...run, id: oid, traceBlobKey: oid, harness: "openai-managed", model: "gpt-6.3-astra" });
+    const pending = { runId: oid, session: "", openai: { requestId: crypto.randomUUID() } };
+    yield* store.saveHandle(pending, "a");
+    assert.deepEqual(yield* store.handles("a"), [pending]);
+    assert.deepEqual(yield* store.handles("b"), []);
+    yield* store.removeHandle(oid, "a");
     const gid = crypto.randomUUID();
     yield* store.create({ ...run, id: gid, traceBlobKey: gid, harness: "google-managed", model: "gemini-4-hydrogen" });
     const google = { environmentId: "env", credentialIds: ["cred"], interactionIds: ["first", "second"] };

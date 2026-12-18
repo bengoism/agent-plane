@@ -21,6 +21,7 @@ test("workerd validates request options and runner container lifecycle", { timeo
       (await worker.fetch(`/?end=${end}&budget=${budget}`)).json());
     const closed = { status: 200, inactivity: 360_000, destroyed: 1, waits: 1, cancelled: false, outcome: "done" };
     assert.deepEqual(yield* run("trace"), { truncated: true });
+    assert.deepEqual(yield* run("openai"), { calls: ["POST", "DELETE"], outcome: "completed", output: 3 });
     assert.deepEqual(yield* run("google"), { calls: ["POST", "DELETE", "DELETE"], outcome: "completed", output: 3 });
     assert.deepEqual(yield* run("eof"), closed);
     assert.deepEqual(yield* run("error", 5_000), { ...closed, inactivity: 120_000, outcome: "error" });

@@ -85,7 +85,7 @@ export function projects({ main, signal, problem }) {
     form.append(el("h3", "Provider credentials", "wide"));
     if (p) form.append(el("small", "Leave blank to keep saved values. Select Clear to remove one.", "wide"));
     const credentials = [
-      ["codexApiKey", "Codex API key"], ["anthropicApiKey", "Anthropic API key"],
+      ["openaiApiKey", "OpenAI managed API key"], ["codexApiKey", "Codex API key"], ["anthropicApiKey", "Anthropic API key"],
       ["geminiApiKey", "Gemini API key"],
       ["managedAgentId", "Managed agent ID"], ["managedEnvironmentId", "Managed environment ID"],
     ];
@@ -161,7 +161,8 @@ export function projects({ main, signal, problem }) {
         group("heading", el("h2", p.name), status(p.status), button("Edit", () => editProject(environments, p))),
         group("context", link(p.slug, "/ui?project=" + encodeURIComponent(p.slug)), p.defaultProfile,
           el("code", p.apiKeyPrefix ? p.apiKeyPrefix + "…" : "No prefix")),
-        group("providers", metric("Codex", codexByok ? "BYOK" : "Platform"),
+        group("providers", metric("OpenAI managed", p.providers.openaiByok ? "BYOK" : "Platform"),
+          metric("Codex", codexByok ? "BYOK" : "Platform"),
           metric("Gemini", geminiByok ? "BYOK" : "Platform"),
           metric("Anthropic", anthropicByok ? "BYOK" : "Platform"), metric("Managed", anthropicManaged ? "Configured" : "Off")),
         metric("This month · UTC", spend + (p.monthlyBudgetUsd ? " of " + usd.format(p.monthlyBudgetUsd) : " · No limit")));

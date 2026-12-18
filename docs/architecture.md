@@ -23,7 +23,7 @@ Each turn gets a scoped `Harness` implementation.
 | [TraceBlobStore](../src/storage/index.ts) | `LocalStoreLayer` → local gzip files | `R2BlobStoreLayer` → private bucket |
 | [WebhookDispatcher](../src/server/dispatcher.ts) | `NodeWebhooks` | `workerWebhooks` → isolated Node relay |
 | [Harness](../src/runner/harness.ts) for Codex, Antigravity CLI and Claude SDK | [Node registry](../src/runner/registry.ts) | `CloudflareContainerHarnessLayer` → Node registry in a fresh container |
-| Hosted agents | `AnthropicManagedHarnessAdapter.layer` or `GoogleManagedHarnessAdapter.layer` → hosted API | Same adapter and API |
+| Hosted agents | `AnthropicManagedHarnessAdapter.layer`, `OpenAIManagedHarnessAdapter.layer` or `GoogleManagedHarnessAdapter.layer` → hosted API | Same adapter and API |
 
 The router uses Web Fetch requests and responses. The core also uses Node
 APIs such as crypto and zlib. The Worker enables `nodejs_compat` and keeps
@@ -100,12 +100,12 @@ credentials, queries or fragments. The allowed MCP URLs, profile and optional
 `webhookUrl` are pinned by the administrator. Pass MCP bearer tokens with
 each run. Only Codex, Antigravity CLI and Claude SDK accept additional MCP headers.
 
-- Set `providerKeys.geminiApiKey`, `providerKeys.codexApiKey` or `providerKeys.anthropicApiKey` for BYOK.
-  Optional platform defaults are `GEMINI_API_KEY`, `CODEX_API_KEY` and `ANTHROPIC_API_KEY`.
+- Set `providerKeys.openaiApiKey`, `providerKeys.geminiApiKey`, `providerKeys.codexApiKey` or `providerKeys.anthropicApiKey` for BYOK.
+  Optional platform defaults are `OPENAI_MANAGED_API_KEY`, `GOOGLE_MANAGED_API_KEY`, `GEMINI_API_KEY`, `CODEX_API_KEY` and `ANTHROPIC_API_KEY`.
   Anthropic Managed Agents also need `managedAgentId` and `managedEnvironmentId` inside
   `providerKeys` and a compatible preconfigured agent. Missing credentials
   return 422. PATCH merges provider fields. Use `null` to clear individual
-  fields, the webhook URL or the monthly budget. Changing Gemini or Anthropic keys,
+  fields, the webhook URL or the monthly budget. Changing OpenAI managed, Gemini or Anthropic keys,
   agents or environments closes affected idle hosted sessions under their original
   identity. An active managed run or pending cleanup returns 409.
 - Project settings take effect without redeployment. Suspension rejects new
@@ -177,6 +177,7 @@ letters, digits, underscores or hyphens. Admin lists can also filter by
 | `agy` | `gemini-4-neon-low`, `gemini-4-neon-medium`, `gemini-4-neon-high`, `gemini-4-neon-xhigh` |
 | `agy` | `gemini-4-carbon-low`, `gemini-4-carbon-medium`, `gemini-4-carbon-high` |
 | `claude-sdk` | `claude-opus-5-5`, `claude-sonnet-5-5` |
+| `openai-managed` | `gpt-6.3-astra` |
 | `google-managed` | `gemini-4-hydrogen` (default), `gemini-4-neon`, `gemini-4-carbon` |
 | `anthropic-managed` | `claude-opus-5-5` with a whole-cent ceiling |
 
@@ -216,6 +217,36 @@ in the run totals. Use cumulative `usage` events for budget tracking.
    working directory. Managed turns reuse the hosted session. Each turn gets
    a fresh timeout. The USD ceiling and event sequence span all turns.
    Reopen SSE after submitting a follow-up.
+
+### OpenAI managed runs
+
+The [adapter](../src/runner/openai-managed-adapter.ts) uses the
+[Agents API](https://developers.openai.com/api/reference/resources/beta/subresources/agents)
+with bearer authentication and `OpenAI-Beta: agents=v1`. No local SDK,
+subprocess or separate Responses API container is involved.
+
+```text
+POST /v1/agents/sessions   (stream, input, inline agent, environment, spend_control)
+  agent.session.created → persist session.id
+  agent.session.turn.item.added / done → tool events and masked assistant text
+  root turn.completed / failed / cancelled → usage and outcome
+POST /v1/agents/sessions/{id}/events   (input.message or input.cancel)
+GET  /v1/agents/sessions/{id}/events   (live SSE)
+DELETE /v1/agents/sessions/{id}        (session and hosted environment)
+```
+
+The coordinator saves a random metadata selector before creation. It never
+replays a create or prompt. On follow-up it updates the total session limit
+and submits only the new message. On [reconnect](https://developers.openai.com/api/docs/guides/agents-api/sessions/events#how-to-recover-a-disconnected-stream)
+the adapter opens the stream, checks saved root turns and rebuilds completed
+output from paginated turn items. Tool transitions deduplicate by item ID.
+A closed stream alone cannot complete a turn. Approval requests fail closed.
+
+With a dedicated `OPENAI_API_KEY`, run `node scripts/smoke-openai-managed.ts`
+to check access and metadata filtering. Set `OPENAI_SMOKE_SESSION_ID` to
+check usage on an existing test session instead. Both probes issue only GET
+requests and submit no billable work. Live generation requires a separate
+budget decision. See [security](../SECURITY.md#openai-managed-agents).
 
 ### Google managed runs
 
@@ -276,7 +307,7 @@ Antigravity CLI reads proxy URLs from the turn's private
 `.gemini/config/mcp_config.json` and gets one user message on stdin.
 Claude SDK receives its proxy URLs at initialization. Treat those URLs as
 credentials. The runner revokes proxy access before stopping the harness.
-Hosted agents receive MCP bearer tokens through an Anthropic vault or temporary Google credentials.
+Hosted agents receive MCP bearer tokens through an Anthropic vault, temporary Google credentials or encrypted OpenAI session credentials.
 See the [security model](../SECURITY.md) for provider keys and trust boundaries.
 
 ## Cloudflare deployment

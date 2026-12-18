@@ -1,6 +1,6 @@
 # agent-plane
 
-Run Codex, Antigravity CLI, Claude Agent SDK and hosted agents from Anthropic and Google behind one HTTP API.
+Run Codex, Antigravity CLI, Claude Agent SDK and hosted agents from Anthropic, Google and OpenAI behind one HTTP API.
 Send the same task to two harnesses, then compare their answers, tool calls,
 latency and cost in the built-in Run Inspector.
 
@@ -100,6 +100,14 @@ one billable request using the project’s environment. The same fields work
 in the JSON above. See [all Gemini 4 model IDs](docs/architecture.md#run-api)
 and [metering limits](docs/metering.md#antigravity-cli).
 
+To run **OpenAI managed Codex** directly from the coordinator, apply migration
+0008 on PostgreSQL. Choose `minimal`, set **OpenAI managed API key** on the
+project or configure `OPENAI_MANAGED_API_KEY` on the coordinator. Use a
+separate OpenAI project from the local CLI. Select `openai-managed` in
+**Runs → New run** or use `"harness":"openai-managed","model":"gpt-6.3-astra"`
+in the example above. Read the [security boundaries](SECURITY.md#openai-managed-agents)
+and [budget limitations](docs/metering.md#openai-managed-agents) before enabling it.
+
 **Local dev without Docker** requires Linux and Node.js 22.18+.
 [Export the required secrets](docs/architecture.md#local-control-plane), then run
 `npm ci && npm test && npm run dev`. SQLite and traces live in `.agent-plane/`.
@@ -134,7 +142,7 @@ Client or Inspector
         +-- snapshots and events  -> SQLite or PostgreSQL
         +-- compressed traces     -> local files or R2
         +-- Codex / agy / Claude SDK -> Node or private HTTP runner :8080
-        +-- Hosted agents         -> Anthropic API or Gemini Interactions API
+        +-- Hosted agents         -> Anthropic, Gemini Interactions or OpenAI Agents API
 ```
 
 | Layer | Options |
@@ -143,7 +151,7 @@ Client or Inspector
 | Database | Standard PostgreSQL with native RLS (Neon, Supabase, RDS, self-hosted) or local SQLite |
 | Traces | Local disk volume or Cloudflare R2. Implement the `Bucket` interface for S3 or MinIO. |
 | Sandboxes | Private Docker runners (Compose for trusted hosts and workloads), Cloudflare Containers (microVMs) or custom Firecracker, Fly or Kata runners over the shared HTTP protocol on `:8080` |
-| Harnesses | Codex CLI, Antigravity CLI, Claude Agent SDK and optional hosted agents from Anthropic and Google behind one `Harness` contract |
+| Harnesses | Codex CLI, Antigravity CLI, Claude Agent SDK and optional hosted agents from Anthropic, Google and OpenAI behind one `Harness` contract |
 
 See [how to wire your own storage and runner adapters](docs/architecture.md#self-hosting-outside-cloudflare).
 

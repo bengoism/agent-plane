@@ -1,3 +1,4 @@
+import { OpenAIManagedHarnessAdapter } from "../src/runner/openai-managed-adapter.ts";
 import { GoogleManagedHarnessAdapter } from "../src/runner/google-managed-adapter.ts";
 import { checkAssets } from "./ui-assets.ts";
 import { Effect, Layer } from "effect";
@@ -783,4 +784,74 @@ test("platform Google managed accounts are isolated from shell-enabled CLI keys"
   f.options.platform!.googleManagedApiKey = hosted;
   await f.events(await f.start(google));
   assert.deepEqual(seen, [hosted]);
+});
+
+const openai = { ...spec, harness: "openai-managed" };
+test("OpenAI admission isolates CLI keys and rejects unsafe shell, MCP and injected state", async t => {
+  const f = await setup(t);
+  const cli = f.options.platform!.codexApiKey!;
+  for (const key of [undefined, cli, cli + " "]) {
+    f.options.platform!.openaiManagedApiKey = key;
+    assert.equal((await f.call("/v1/runs", f.beta, openai)).status, 422);
+  }
+  assert.equal((await f.call("/v1/runs", f.alpha, spec)).status, 422);
+  f.options.platform!.openaiManagedApiKey = randomUUID();
+  assert.equal((await f.call("/v1/runs", f.alpha, openai)).status, 422);
+  const server = { name: "test", url: "https://example.test/mcp", bearerToken: randomUUID() };
+  for (const extra of [{ transport: "sse" }, { headers: { "X-Test": "synthetic" } }]) {
+    assert.equal((await f.call("/v1/runs", f.beta, { ...openai, mcpServers: [{ ...server, ...extra }] })).status, 422);
+  }
+  assert.equal((await f.call("/v1/runs", f.beta, { ...openai, session: "sess_other" })).status, 400);
+  assert.deepEqual(await Effect.runPromise(f.store.list({})), []);
+});
+
+test("OpenAI BYOK rejects a bad key without trapping rotation, resumes and recovers failed cleanup", async t => {
+  const f = await setup(t);
+  const bad = randomUUID(), good = randomUUID();
+  const rotate = (openaiApiKey: string) => fetch(f.base + "/v1/projects/beta", {
+    method: "PATCH", headers: { authorization: "Bearer " + f.admin, "content-type": "application/json" },
+    body: JSON.stringify({ providerKeys: { openaiApiKey } }),
+  });
+  const calls: string[] = [];
+  let denied = true, fail = true;
+  const usage = { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 1 } };
+  const turn = { session_id: "sess_1", id: "turn_1", status: "completed", subagent_id: null, usage };
+  const stream = (...frames: object[]) => new Response(frames.map(e => "data: " + JSON.stringify(e) + "\n\n").join(""));
+  f.options.openaiManaged = OpenAIManagedHarnessAdapter.layer({ apiKey: good, fetch: async (target, init) => {
+    const req = new Request(target, init);
+    const path = req.url.split("/sessions")[1]!;
+    calls.push(req.method + " " + path);
+    if (denied) return new Response(null, { status: 401 });
+    if (path === "") return stream({ type: "agent.session.created", session: { id: "sess_1" }, event_id: "e1" },
+      { type: "agent.session.turn.completed", turn, event_id: "e2" });
+    if (req.method === "DELETE") return new Response(null, { status: fail ? 503 : 204 });
+    if (req.method === "POST") {
+      const body = await req.json();
+      if (body.events?.[0]?.input) assert.equal(body.events[0].input[0].content[0].text, "next");
+      return new Response(null, { status: 204 });
+    }
+    if (path.endsWith("/events")) return stream();
+    if (path.includes("/items?")) return Response.json({ data: [], has_more: false, last_id: null });
+    return Response.json({ data: [{ ...turn, id: "turn_2" }, turn] });
+  } });
+  assert.equal((await rotate(bad)).status, 200);
+  await f.events(await f.start(openai, f.beta), 0, f.beta);
+  assert.deepEqual(await Effect.runPromise(f.store.handles()), []);
+  assert.equal((await rotate(good)).status, 200);
+  denied = false;
+  const path = await f.start(openai, f.beta);
+  await f.events(path, 0, f.beta);
+  assert.equal((await f.call(path + "/messages", f.beta, { text: "next" })).status, 202);
+  await f.events(path, 0, f.beta);
+  const run = await (await f.call(path, f.beta)).json();
+  assert.equal(run.usage.costUsdNanos, 2000000);
+  assert.equal(run.externalSessionId, "sess_1");
+  assert.equal((await f.call(path, f.alpha)).status, 404);
+  assert.equal((await rotate(randomUUID())).status, 409);
+  assert.equal((await Effect.runPromise(f.store.handles()))[0]?.openai?.turnId, "turn_2");
+  fail = false;
+  await Effect.runPromise(recover(f.options).pipe(Effect.provideService(ControlPlaneStore, f.store)));
+  assert.deepEqual(calls.slice(-2), ["POST /sess_1/events", "DELETE /sess_1"]);
+  assert.deepEqual(await Effect.runPromise(f.store.handles()), []);
 });

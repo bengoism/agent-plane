@@ -31,7 +31,7 @@ export const serverSpec = S.Struct({
 
 export const RunContract = S.Struct({
   runId: label,
-  harness: S.Literals(["codex", "claude-sdk", "anthropic-managed", "google-managed", "agy"]),
+  harness: S.Literals(["codex", "claude-sdk", "anthropic-managed", "google-managed", "openai-managed", "agy"]),
   model: S.NonEmptyString,
   containerProfile: environmentSlug,
   allowShell: S.optionalKey(S.Boolean),
@@ -42,9 +42,9 @@ export const RunContract = S.Struct({
 
 export type RunConfig = typeof RunContract.Type;
 export type HarnessKind = RunConfig["harness"];
-export type HostedKind = "anthropic-managed" | "google-managed";
+export type HostedKind = "anthropic-managed" | "google-managed" | "openai-managed";
 export const isHostedHarness = (kind: HarnessKind): kind is HostedKind =>
-  kind === "anthropic-managed" || kind === "google-managed";
+  kind === "anthropic-managed" || kind === "google-managed" || kind === "openai-managed";
 export type RunnerKind = Exclude<HarnessKind, HostedKind>;
 export type ContainerProfile = RunConfig["containerProfile"];
 export type BudgetConfig = RunConfig["budget"];

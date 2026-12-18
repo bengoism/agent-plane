@@ -1,3 +1,4 @@
+import { OpenAIManagedHarnessAdapter } from "../../src/runner/openai-managed-adapter.ts";
 import { GoogleManagedHarnessAdapter } from "../../src/runner/google-managed-adapter.ts";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { R2BlobStore } from "../../src/storage/r2-store.ts";
@@ -51,6 +52,26 @@ export default {
     }
     const params = new URL(request.url).searchParams;
     const end = params.get("end");
+    if (end === "openai") {
+      const calls: string[] = [];
+      const adapter = new OpenAIManagedHarnessAdapter({ apiKey: "test", fetch: async (url, init) => {
+        const req = new Request(url, init);
+        if (req.redirect !== "manual" || !init?.signal) throw new Error();
+        calls.push(req.method);
+        if (req.method === "DELETE") return new Response(null, { status: 204 });
+        const turn = { id: "turn", status: "completed", session_id: "sess", subagent_id: null,
+          usage: { input_tokens: 5, input_tokens_details: { cached_tokens: 1 },
+            output_tokens: 3, output_tokens_details: { reasoning_tokens: 2 } } };
+        return new Response([{ type: "agent.session.created", session: { id: "sess" }, event_id: "a" },
+          { type: "agent.session.turn.completed", turn, event_id: "b" }].map(e => "data: " + JSON.stringify(e) + "\n\n").join(""));
+      } });
+      const result = await Effect.runPromise(Effect.scoped(adapter.run({
+        environment: { allowShell: false, imageRef: "minimal", resourceTier: "standard-1", egressMode: "restricted", allowedHosts: [] },
+        config: { runId: "run", prompt: "hello", harness: "openai-managed", model: "gpt-6.3-astra",
+          containerProfile: "minimal", mcpServers: [], budget: { maxUsd: 1, softWarnUsd: 0.5, timeoutMs: 3000 } },
+      }, () => {})));
+      return Response.json({ calls, outcome: result.outcome, output: result.usage.outputTokens });
+    }
     if (end === "google") {
       const calls: string[] = [];
       const adapter = new GoogleManagedHarnessAdapter({ apiKey: "test", fetch: async (url, init) => {
