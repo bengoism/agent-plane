@@ -1,4 +1,4 @@
-import type { GoogleSession } from "../runner/harness.ts";
+import type { OpenAISession, GoogleSession } from "../runner/harness.ts";
 import type { Environment, EnvironmentPatch } from "../contracts/environments.ts";
 import { Context, type Effect } from "effect";
 import type { StorageError } from "../errors.ts";
@@ -40,6 +40,7 @@ export interface CleanupHandle {
   session: string;
   vault?: string;
   google?: GoogleSession;
+  openai?: OpenAISession;
 }
 
 type Stored<A> = Effect.Effect<A, StorageError>;
@@ -58,7 +59,7 @@ export interface ProjectRecord {
   webhookUrl: string | null;
   webhookSecretEnc: Buffer | null;
   providerKeysEnc: Buffer | null;
-  providers: { codexByok: boolean; geminiByok: boolean; anthropicByok: boolean; anthropicManaged: boolean };
+  providers: { openaiByok?: boolean; codexByok: boolean; geminiByok: boolean; anthropicByok: boolean; anthropicManaged: boolean };
   monthlyBudgetNanos: number | null;
   monthSpendNanos: number;
   createdAt: string;

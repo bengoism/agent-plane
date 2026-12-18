@@ -41,6 +41,25 @@ cost     = ordinary * inputRate + cachedInputTokens * readRate
 For example, 1,000 Astra input tokens including 600 reads and 100 writes,
 plus 50 output tokens, cost 5,640,000 nanodollars ($0.00564).
 
+## OpenAI managed agents
+
+The coordinator sets [spend_control.limit](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage#set-a-session-budget)
+in whole USD cents, rounded down across the session. A budget below one
+cent stops before creation. Enforcement is best effort. Usage can lag
+and work already in progress can exceed the limit. The adapter checks
+each root turn against the remaining budget and handles provider budget
+events. It retries missing counts briefly. A successful turn without
+recoverable usage fails locally. Interrupted turns may be undercounted.
+
+[Turn usage](https://developers.openai.com/api/docs/guides/agents-api/observability#understand-token-usage)
+includes cached tokens in input and reasoning in output. The root turn
+includes delegated usage. The adapter adds neither reasoning nor subagent
+totals a second time. OpenAI [prices](https://developers.openai.com/api/docs/pricing)
+each model request separately. The API exposes aggregate turn counts, so
+above 272,000 input tokens the adapter conservatively applies the long rate
+to the whole turn. Multiple short requests can trigger an early budget
+stop. Token estimates exclude separate sandbox and tool charges.
+
 ## Codex and the 272,000-token boundary
 
 The [Codex adapter](../src/runner/codex-adapter.ts) assumes 30-minute writes

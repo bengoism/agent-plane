@@ -20,7 +20,7 @@ const budget = S.Finite.check(S.isGreaterThan(0), S.makeFilter(money));
 const token = S.String.check(S.isPattern(/^[!-~]{1,4096}$/));
 const resource = S.String.check(S.isPattern(/^[\w-]{1,256}$/));
 const keys = S.Struct({
-  codexApiKey: S.optionalKey(token), anthropicApiKey: S.optionalKey(token), geminiApiKey: S.optionalKey(token),
+  openaiApiKey: S.optionalKey(token), codexApiKey: S.optionalKey(token), anthropicApiKey: S.optionalKey(token), geminiApiKey: S.optionalKey(token),
   managedAgentId: S.optionalKey(resource), managedEnvironmentId: S.optionalKey(resource),
 });
 const create = S.Struct({
@@ -32,7 +32,7 @@ const patch = S.Struct({
   status: S.optionalKey(S.Literals(["active", "suspended"])),
   webhookUrl: S.optionalKey(S.NullOr(https)), monthlyBudgetUsd: S.optionalKey(S.NullOr(budget)),
   providerKeys: S.optionalKey(S.Struct({
-    codexApiKey: S.optionalKey(S.NullOr(token)), anthropicApiKey: S.optionalKey(S.NullOr(token)),
+    openaiApiKey: S.optionalKey(S.NullOr(token)), codexApiKey: S.optionalKey(S.NullOr(token)), anthropicApiKey: S.optionalKey(S.NullOr(token)),
     geminiApiKey: S.optionalKey(S.NullOr(token)),
     managedAgentId: S.optionalKey(S.NullOr(resource)), managedEnvironmentId: S.optionalKey(S.NullOr(resource)),
   })),
@@ -76,11 +76,12 @@ const configure = Effect.fnUntraced(function*(key: Keyring, p: ProjectRecord, in
     const merged = { ...previous, ...input.providerKeys };
     const filtered = Object.fromEntries(Object.entries(merged).filter(([, v]) => v !== null));
     p.providerKeysEnc = Object.keys(filtered).length ? yield* seal(key, p.id, "provider_keys", JSON.stringify(filtered)) : null;
-    p.providers = { codexByok: !!merged.codexApiKey, anthropicByok: !!merged.anthropicApiKey, geminiByok: !!merged.geminiApiKey,
+    p.providers = { openaiByok: !!merged.openaiApiKey, codexByok: !!merged.codexApiKey, anthropicByok: !!merged.anthropicApiKey, geminiByok: !!merged.geminiApiKey,
       anthropicManaged: !!(merged.managedAgentId && merged.managedEnvironmentId) };
     const changed: HostedKind[] = [];
     if ((["anthropicApiKey", "managedAgentId", "managedEnvironmentId"] as const)
       .some(k => previous[k] !== (merged[k] ?? undefined))) changed.push("anthropic-managed");
+    if (previous.openaiApiKey !== (merged.openaiApiKey ?? undefined)) changed.push("openai-managed");
     if (previous.geminiApiKey !== (merged.geminiApiKey ?? undefined)) changed.push("google-managed");
     return changed;
   }
@@ -96,7 +97,7 @@ export const provision = Effect.fnUntraced(function*(key: Keyring, body: unknown
   const p: ProjectRecord = {
     id, slug, name, defaultProfile, status: "active", apiKeyHash: hash(apiKey), apiKeyPrefix: apiKey.slice(0, 12),
     webhookSecretEnc: yield* seal(key, id, "webhook_secret", webhookSecret), webhookUrl: null, mcpUrls: [],
-    providerKeysEnc: null, providers: { codexByok: false, geminiByok: false, anthropicByok: false, anthropicManaged: false },
+    providerKeysEnc: null, providers: { openaiByok: false, codexByok: false, geminiByok: false, anthropicByok: false, anthropicManaged: false },
     monthlyBudgetNanos: null, monthSpendNanos: 0, createdAt: "", updatedAt: "", revision: 0,
   };
   yield* configure(key, p, input);

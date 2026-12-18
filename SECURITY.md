@@ -23,7 +23,7 @@ data. Remove tokens, request bodies, traces and identifying details.
 - **Runners.** For Codex, Antigravity CLI and Claude SDK, the [loopback proxy](src/runner/mcp-proxy.ts)
   injects MCP tokens and extra headers in memory. Treat the private URLs as
   credentials. Provider API keys enter the child environment. Hosted agents
-  use an Anthropic vault or temporary Google credentials for MCP tokens. Trust only approved upstreams and isolate
+  use an Anthropic vault, temporary Google credentials or encrypted OpenAI session credentials for MCP tokens. Trust only approved upstreams and isolate
   mutually untrusted jobs with separate OS identities or containers.
 - **Outbound traffic.** Administrators allowlist exact HTTPS MCP URLs.
   Webhook SSRF checks reject non-public DNS results and pin the destination
@@ -37,6 +37,37 @@ data. Remove tokens, request bodies, traces and identifying details.
 
 Keep secrets out of names, prompts, URLs, metadata and logs. See the
 [deployment checklist](docs/deploy.md) for role separation and secret setup.
+
+## OpenAI managed agents
+
+`openai-managed` sends prompts and tool data to OpenAI. Sessions persist
+for follow-ups. Check your project's retention and residency requirements.
+The coordinator requests deletion at session close, eviction or recovery.
+Physical cleanup can continue asynchronously. A failed deletion leaves a
+private cleanup handle. For an ambiguous create, recovery searches by a
+random request ID. An empty lookup remains pending for 24 hours, after
+which a successful empty lookup clears the handle. Check the provider
+dashboard for orphaned sessions if creation or cleanup fails.
+
+Use `providerKeys.openaiApiKey` for hosted BYOK and `codexApiKey` for the
+CLI. When Codex is registered, platform use requires a dedicated coordinator
+secret `OPENAI_MANAGED_API_KEY`. Never inject it into a runner. Keep CLI
+keys, managed keys and mutually untrusted tenants in separate OpenAI
+projects. The service rejects matching CLI and managed keys within the
+resolved project and platform configuration. It cannot detect shared
+accounts behind different keys or compare credentials across tenants.
+
+Shell off selects `environment.type: "none"`, including under restricted
+egress. Only shell-enabled, unrestricted profiles may create a hosted
+sandbox. Restricted shell and shell changes on follow-up return HTTP 422.
+No web search or container environment secrets are configured.
+[Remote MCP](https://developers.openai.com/api/docs/guides/agents-api/tools/mcp)
+runs from the OpenAI service outside sandbox networking. Only project-approved
+HTTPS Streamable HTTP URLs are accepted. OpenAI encrypts per-session HTTP
+authorization and omits it from the session resource. Extra headers and
+legacy SSE transports are rejected with 422. Scope tokens narrowly and
+trust the server with the data it receives. The adapter excludes raw tool
+arguments, results and provider errors from traces and masks final text.
 
 ## Google managed agents
 

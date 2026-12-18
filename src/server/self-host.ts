@@ -49,6 +49,7 @@ function config(env: NodeJS.ProcessEnv) {
       limits: capacity(env),
       retainGoogleInteractions: env.GOOGLE_MANAGED_RETAIN_INTERACTIONS === "true",
       platform: {
+        openaiManagedApiKey: env.OPENAI_MANAGED_API_KEY ? token("OPENAI_MANAGED_API_KEY") : undefined,
         googleManagedApiKey: env.GOOGLE_MANAGED_API_KEY ? token("GOOGLE_MANAGED_API_KEY") : undefined,
         geminiApiKey: env.GEMINI_API_KEY ? token("GEMINI_API_KEY") : undefined,
         codexApiKey: env.CODEX_API_KEY ? token("CODEX_API_KEY") : undefined,

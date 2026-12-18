@@ -11,6 +11,7 @@ import { Harness, runHarness, type HarnessLayer, type RunContext, type RunError 
 import { ControlPlaneStore, TraceBlobStore, type CleanupHandle, type ProjectRecord, type Run } from "../storage/index.ts";
 import { TraceBuffer } from "../storage/trace.ts";
 import { capacity, decodeCreate, hash, validateInput, type Options } from "./config.ts";
+import { OpenAIManagedHarnessAdapter, openaiPolicy } from "../runner/openai-managed-adapter.ts";
 import { GoogleManagedHarnessAdapter, googlePolicy } from "../runner/google-managed-adapter.ts";
 import { AnthropicManagedHarnessAdapter } from "../runner/anthropic-managed-adapter.ts";
 import { open, seal } from "../storage/crypto.ts";
@@ -77,7 +78,8 @@ function cleanup(store: ControlPlaneStore, adapter: HarnessLayer | undefined, ha
   const close = Effect.gen(function*() {
     const harness = yield* Harness;
     if (!harness.closeSession) return yield* new HarnessError();
-    yield* (handle.google ? harness.closeSession(session, vault, interrupt, handle.google)
+    yield* (handle.openai ? harness.closeSession(session, vault, interrupt, undefined, handle.openai)
+      : handle.google ? harness.closeSession(session, vault, interrupt, handle.google)
       : harness.closeSession(session, vault, interrupt));
     yield* store.removeHandle(runId, project);
   });
@@ -92,17 +94,25 @@ const resolveHarness = Effect.fnUntraced(function*(options: Options, project: Pr
   // A shell-enabled CLI can read its own process environment.
   const platform = options.platform;
   const managedKey = platform?.googleManagedApiKey ?? (!options.adapters.agy ? platform?.geminiApiKey : undefined);
+  const openai = platform?.openaiManagedApiKey ?? (!options.adapters.codex ? platform?.codexApiKey : undefined);
   const apiKey = kind === "codex" ? keys.codexApiKey ?? options.platform?.codexApiKey
+    : kind === "openai-managed" ? keys.openaiApiKey ?? openai
     : kind === "google-managed" ? keys.geminiApiKey ?? managedKey
     : kind === "agy" ? keys.geminiApiKey ?? platform?.geminiApiKey
     : keys.anthropicApiKey ?? options.platform?.anthropicApiKey;
-  if (!apiKey || (kind === "google-managed" && options.adapters.agy && apiKey === platform?.geminiApiKey) ||
+  if (!apiKey ||
+      ((kind === "codex" || kind === "openai-managed") && !/^[!-~]+$/.test(apiKey)) ||
+      (kind === "openai-managed" && options.adapters.codex &&
+        (apiKey === platform?.codexApiKey?.trim() || apiKey === keys.codexApiKey)) ||
+      (kind === "codex" && (apiKey === platform?.openaiManagedApiKey?.trim() || apiKey === keys.openaiApiKey)) ||
+      (kind === "google-managed" && options.adapters.agy && apiKey === platform?.geminiApiKey) ||
       (kind === "agy" && apiKey === platform?.googleManagedApiKey)) return yield* new ProviderUnavailableError();
   const { managedAgentId: agentId, managedEnvironmentId: environmentId } = keys;
   const adapter = kind === "anthropic-managed"
     ? options.managed ?? (agentId && environmentId ? AnthropicManagedHarnessAdapter.layer({ apiKey, agentId, environmentId }) : undefined)
     : kind === "google-managed"
       ? options.googleManaged ?? GoogleManagedHarnessAdapter.layer({ apiKey, retainInteractions: options.retainGoogleInteractions })
+      : kind === "openai-managed" ? options.openaiManaged ?? OpenAIManagedHarnessAdapter.layer({ apiKey })
       : options.adapters[kind];
   if (!adapter) return yield* new ProviderUnavailableError();
   return { apiKey, adapter, secrets: [apiKey, ...Object.values(keys)] };
@@ -297,8 +307,10 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
       } },
       environment: job.environment, secrets, apiKey: job.apiKey,
       session: job.handle ? { ...job.handle, id: job.handle.session, usage: base } : undefined,
+      onSessionClosed: () => store.removeHandle(runId, run.project).pipe(
+        Effect.tap(() => Effect.sync(() => { delete job.handle; }))),
       onVault: vault => saveHandle({ runId, session: "", vault }),
-      onSession: (session, vault, google) => saveHandle({ runId, session, vault, google }),
+      onSession: (session, vault, google, openai) => saveHandle({ runId, session, vault, google, openai }),
       trace(raw) { job.trace.append(raw, secrets); },
     };
     const turn = runHarness(context, observe).pipe(
@@ -429,6 +441,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     return yield* admission(project.id)(Effect.gen(function*() {
       const current = yield* recheck(project, token);
       const environment = yield* requireEnvironment(current.defaultProfile, options.runnerAvailable, current.slug);
+      if (harness === "openai-managed") yield* openaiPolicy(environment, mcpServers);
       if (harness === "google-managed") yield* googlePolicy(environment.allowShell, mcpServers);
       const maxUsdNanos = yield* limit(current, harness, Math.round(input.budget.maxUsd * 1e9));
       const maxUsd = maxUsdNanos / 1e9;
@@ -468,6 +481,7 @@ const makeControlPlane = Effect.fnUntraced(function*(options: Options) {
     yield* admission(project.id)(Effect.gen(function*() {
       const current = yield* recheck(project, token);
       const environment = yield* requireEnvironment(current.defaultProfile, options.runnerAvailable, current.slug);
+      if (run.harness === "openai-managed") yield* openaiPolicy(environment, config.mcpServers, config.allowShell);
       if (run.harness === "google-managed") yield* googlePolicy(environment.allowShell, config.mcpServers, config.allowShell);
       const max = yield* limit(current, run.harness, run.maxUsdNanos, run.usage.costUsdNanos);
       if (sessions.get(id) !== session || closed) return yield* new ConflictError({ message: "No resumable session" });
